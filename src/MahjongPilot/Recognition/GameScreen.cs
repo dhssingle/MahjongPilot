@@ -1,0 +1,235 @@
+using System.Drawing;
+using MahjongPilot.Capture;
+
+namespace MahjongPilot.Recognition;
+
+internal sealed class GameScreen(PixelImage image, TextWord[][] lines, GameTextReader? reader = null, CancellationToken token = default)
+{
+    private TextWord[][]? readingLines;
+
+    public PixelImage Image { get; } = image;
+    internal GameTextReader? Reader { get; } = reader;
+    internal CancellationToken Token { get; } = token;
+
+    // Full-screen OCR often emits one Chinese character per word, sometimes on separate lines.
+    internal IReadOnlyList<TextWord[]> TextLines => readingLines ??= Regroup(lines);
+
+    public string? BlockingPrompt => new[] { "显示可用手牌", "没有更多的匹配", "离开挑战" }
+        .FirstOrDefault(label => Locate(label, Area(0.08, 0.08, 0.92, 0.86)) is not null);
+
+    public static GameScreen Read(GameTextReader reader, PixelImage image, CancellationToken token)
+        => new(image, reader.ReadWords(image, new Rectangle(0, 0, image.Width, image.Height), token), reader, token);
+
+    public bool HasDailyHeader() => Locate("每日挑战", Area(0.04, 0, 0.62, 0.16)) is not null;
+
+    public Rectangle? DailyEntry()
+    {
+        if (BlockingPrompt is not null || HasDailyHeader() || HasLeavePrompt()) return null;
+        return Locate("每日挑战", Area(0, 0.14, 0.96, 0.9));
+    }
+
+    public Rectangle? Back() => Locate("返回", Area(0, 0, 0.22, 0.16)) is { } label
+        ? new Rectangle(label.X, Math.Max(0, label.Y - label.Height), label.Width, label.Height * 2)
+        : null;
+
+    public Rectangle? ResultDismiss()
+    {
+        Rectangle levelHeading = Area(0.28, 0.16, 0.72, 0.38);
+        if (Contains("升级", levelHeading) && Contains("您达到了", levelHeading))
+        {
+            Rectangle levelButton = Area(0.39, 0.67, 0.61, 0.82);
+            return Locate("确定", levelButton);
+        }
+
+        // Exclude the right-hand ad panel ("想要关闭广告？") by bounding to the modal dialog region.
+        Rectangle area = Area(0.04, 0.10, 0.72, 0.86);
+        bool hasHeading = Locate("挑战完成", area) is not null
+            || Locate("完成挑战", area) is not null
+            || Locate("挑战成功", area) is not null
+            || Locate("挑战失败", area) is not null
+            || Locate("你赢了", area) is not null
+            || Locate("获得徽章", area) is not null
+            || Locate("月度徽章", area) is not null
+            || Contains("挑战成功", area)
+            || Contains("挑战完成", area)
+            || Contains("挑战未完成", area)
+            || Contains("挑战失败", area)
+            || Contains("时间已耗尽", area);
+        if (!hasHeading) return null;
+        foreach (string label in new[] { "收集奖励", "主页", "返回每日挑战", "继续", "确定", "下一关", "好的", "关闭", "跳过", "完成" })
+        {
+            if (Locate(label, area) is { } button) return button;
+        }
+        if (Contains("任意位置跳过", area) || Contains("跳过", area))
+            return Area(0.28, 0.70, 0.48, 0.78);
+        return null;
+    }
+
+    public Rectangle? StartChallenge()
+    {
+        Rectangle area = Area(0.12, 0.25, 0.88, 0.80);
+        if (Locate("开始游戏", area) is { } exact) return exact;
+        if (Locate("取消", area) is null && !Contains("取消", area)) return FallbackStartChallenge();
+        Rectangle leftButton = Area(0.18, 0.45, 0.56, 0.72);
+        if (Locate("开始", leftButton) is { } startWord) return startWord;
+        foreach (TextWord[] line in TextLines)
+        {
+            var words = line.Where(word => leftButton.Contains(Center(word.Bounds))).ToArray();
+            if (words.Length == 0) continue;
+            string joined = string.Concat(words.Select(word => Clean(word.Text)));
+            if (joined.StartsWith("开始", StringComparison.Ordinal))
+                return words.Select(word => word.Bounds).Aggregate(Rectangle.Union);
+        }
+        return FallbackStartChallenge();
+    }
+
+    private Rectangle? FallbackStartChallenge()
+    {
+        if (Reader is not { } reader) return null;
+        Rgb fill = Image[Image.Width * 37 / 100, Image.Height * 63 / 100];
+        Rgb cancel = Image[Image.Width * 63 / 100, Image.Height * 63 / 100];
+        if (fill.Red <= 165 || fill.Red - fill.Blue <= 90 || cancel.Green - cancel.Red <= 20) return null;
+        Rectangle leftButton = Area(0.26, 0.56, 0.49, 0.70);
+        string scaled = Clean(reader.ReadScaledText(Image, leftButton, Token, scale: 2));
+        return scaled.Contains("开始", StringComparison.Ordinal) ? leftButton : null;
+    }
+
+    public Rectangle? ContinueGame() => Locate("继续游戏", Area(0.12, 0.28, 0.7, 0.78));
+
+    public bool HasLeavePrompt()
+    {
+        Rectangle notice = Area(0.22, 0.33, 0.82, 0.54);
+        if (Contains("放弃当前", notice) || Contains("放弃目前", notice) || Contains("确定要这样做", notice)) return true;
+        if (Reader is { } reader)
+        {
+            Rgb fill = Image[Image.Width * 34 / 100, Image.Height * 63 / 100];
+            Rgb cancel = Image[Image.Width * 62 / 100, Image.Height * 63 / 100];
+            if (fill.Red > 165 && fill.Red - fill.Blue > 90 && cancel.Green - cancel.Red > 20)
+            {
+                string scaled = Clean(reader.ReadScaledText(Image, notice, Token, scale: 2));
+                if (scaled.Contains("放弃", StringComparison.Ordinal)
+                    || scaled.Contains("确定要", StringComparison.Ordinal)
+                    || scaled.Contains("离开", StringComparison.Ordinal))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    public Rectangle? ConfirmLeave()
+    {
+        Rectangle area = Area(0.12, 0.28, 0.88, 0.82);
+        if (HasLeavePrompt())
+        {
+            Rectangle leftButton = Area(0.26, 0.56, 0.53, 0.70);
+            if (Locate("确定", leftButton) is { } confirm) return confirm;
+            Rgb fill = Image[Image.Width * 34 / 100, Image.Height * 63 / 100];
+            Rgb cancel = Image[Image.Width * 62 / 100, Image.Height * 63 / 100];
+            if (fill.Red > 165 && fill.Red - fill.Blue > 90 && cancel.Green - cancel.Red > 27)
+                return leftButton;
+        }
+        if (Locate("取消", area) is not null || Contains("取消", area))
+            return Locate("确定", area);
+        if (Locate("否", area) is not null)
+            return Locate("是", area);
+        return null;
+    }
+
+    public Rectangle Area(double left, double top, double right, double bottom)
+        => Rectangle.FromLTRB((int)(Image.Width * left), (int)(Image.Height * top),
+            (int)(Image.Width * right), (int)(Image.Height * bottom));
+
+    public Rectangle? Locate(string label, Rectangle area)
+    {
+        using var matches = Matches(label, area).GetEnumerator();
+        if (!matches.MoveNext()) return null;
+        Rectangle first = matches.Current;
+        return matches.MoveNext() ? null : first;
+    }
+
+    public IEnumerable<Rectangle> Matches(string label, Rectangle area)
+    {
+        string[] wanted = label.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        foreach (TextWord[] line in TextLines)
+        {
+            for (int start = 0; start + wanted.Length <= line.Length; start++)
+            {
+                if (TrySpan(line, start, wanted.Length, area, wanted, out Rectangle box))
+                    yield return box;
+            }
+
+            if (wanted.Length != 1) continue;
+            int maxJoin = Math.Min(8, wanted[0].Length);
+            for (int start = 0; start < line.Length; start++)
+            {
+                for (int length = 2; length <= maxJoin && start + length <= line.Length; length++)
+                {
+                    if (TrySpan(line, start, length, area, wanted, out Rectangle box))
+                        yield return box;
+                }
+            }
+        }
+    }
+
+    public bool Contains(string label, Rectangle area)
+    {
+        foreach (TextWord[] line in TextLines)
+        {
+            TextWord[] inside = line.Where(word => area.Contains(Center(word.Bounds))).ToArray();
+            if (inside.Any(word => Clean(word.Text).Contains(label, StringComparison.Ordinal))) return true;
+            if (string.Concat(inside.Select(word => Clean(word.Text))).Contains(label, StringComparison.Ordinal)) return true;
+        }
+        return false;
+    }
+
+    public static Point Center(Rectangle box) => new(box.X + box.Width / 2, box.Y + box.Height / 2);
+
+    private static TextWord[][] Regroup(TextWord[][] source)
+    {
+        var words = source.SelectMany(line => line).OrderBy(word => word.Bounds.Top).ThenBy(word => word.Bounds.Left).ToArray();
+        var rows = new List<List<TextWord>>();
+        foreach (TextWord word in words)
+        {
+            List<TextWord>? row = rows.Count > 0 && Close(rows[^1], word) ? rows[^1] : null;
+            if (row is null) rows.Add([word]);
+            else row.Add(word);
+        }
+        return rows.Select(row => row.OrderBy(item => item.Bounds.Left).ToArray()).ToArray();
+
+        static bool Close(List<TextWord> row, TextWord word)
+        {
+            int height = Math.Max(word.Bounds.Height, row.Max(item => item.Bounds.Height));
+            return Math.Abs(Center(word.Bounds).Y - Center(row[0].Bounds).Y) <= height / 2;
+        }
+    }
+
+    public static string Clean(string text)
+    {
+        text = text.Trim().Trim('\u200e', '\u200f', '\u202a', '\u202c', '\u202d', '!', '！', '?', ':', '.', ',', '，', '。', '、');
+        if (!text.Any(character => character is >= '０' and <= '９')) return text;
+        return string.Create(text.Length, text, static (buffer, source) =>
+        {
+            for (int index = 0; index < source.Length; index++)
+                buffer[index] = source[index] is >= '０' and <= '９' ? (char)('0' + source[index] - '０') : source[index];
+        });
+    }
+
+    private static bool TrySpan(TextWord[] line, int start, int length, Rectangle area, string[] wanted, out Rectangle box)
+    {
+        box = line[start].Bounds;
+        var words = new string[length];
+        for (int offset = 0; offset < length; offset++)
+        {
+            TextWord word = line[start + offset];
+            if (!area.Contains(Center(word.Bounds))) return false;
+            words[offset] = Clean(word.Text);
+            box = Rectangle.Union(box, word.Bounds);
+        }
+
+        if (words.Any(string.IsNullOrWhiteSpace)) return false;
+        if (wanted.Length == 1)
+            return string.Concat(words).Equals(wanted[0], StringComparison.OrdinalIgnoreCase);
+        return length == wanted.Length && words.Zip(wanted).All(pair =>
+            pair.First.Equals(pair.Second, StringComparison.OrdinalIgnoreCase));
+    }
+}
