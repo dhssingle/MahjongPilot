@@ -9,8 +9,10 @@ internal static class UndoTray
     public static Point Button(Rectangle board)
         => new(board.X + board.Width * 918 / 1000, board.Bottom - board.Width * 14 / 1000);
 
-    // Rows sit one tile-height apart. Newest is the top row; older pairs are below it.
-    internal static int RowPitch(Rectangle board) => Math.Max(1, board.Width * 75 / 1000);
+    // Rows sit one tile apart. Newest is the top row; older pairs are below it.
+    // A 1482px-wide client measures 104px between row tops. Stepping 75/1000 (111px)
+    // from a gap walks a deep click off the face.
+    internal static int RowPitch(Rectangle board) => Math.Max(1, board.Width * 70 / 1000);
 
     internal static Point SlotCenter(Rectangle board, int top, int index = 0)
     {
@@ -87,30 +89,18 @@ internal static class UndoTray
         if (newest is null) return BandTops(collapsed, expanded, board);
         Rectangle probe = Slot(board, 0);
         int top = newest.Value.Y - probe.Height / 2;
-        int limit = probe.Y - probe.Height / 2;
         int pitch = RowPitch(board);
-        var tops = new List<int> { top };
-        int y = top + probe.Height;
-        int previous = top;
-        while (tops.Count < 12 && y <= limit)
+        // The oldest visible pair sits in the button well, level with the collapsed slot.
+        // Stopping half a slot above that well dropped the row and sent the wheel
+        // looking for it. A wheel on the board zooms the tiles.
+        int lowest = probe.Y + probe.Height / 5;
+        var tops = new List<int>();
+        for (int i = 0; tops.Count < 8; i++)
         {
-            while (y <= limit && !RowChanged(collapsed, expanded, board, y)) y++;
-            int runStart = y;
-            int run = 0;
-            while (y <= limit && RowChanged(collapsed, expanded, board, y))
-            {
-                run++;
-                y++;
-            }
-            if (run < probe.Height / 2) continue;
-            int rows = Math.Max(1, (run + pitch / 2) / pitch);
-            for (int row = 0; row < rows && tops.Count < 12; row++)
-            {
-                int rowTop = runStart + row * pitch;
-                if (rowTop < previous + probe.Height / 2 || rowTop > limit) continue;
-                tops.Add(rowTop);
-                previous = rowTop;
-            }
+            int rowTop = top + i * pitch;
+            if (rowTop > lowest) break;
+            if (i > 0 && !RowChanged(collapsed, expanded, board, rowTop)) break;
+            tops.Add(rowTop);
         }
         return tops.ToArray();
     }

@@ -275,6 +275,53 @@ public sealed class GameTests
     }
 
     [Fact]
+    public void UndoHistoryClicksEveryVisibleRowIncludingThePairInTheButtonWell()
+    {
+        // 12月7日匹配攻击, 1482px client. Six history rows, the last one sitting in the
+        // green well. The gaps are tile rims, so a single changed-run used to split
+        // them from the gap and drop the well row.
+        Rectangle board = new(0, 192, 1482, 797);
+        Assert.Equal(837, UndoTray.Slot(board, 0).Y);
+        int[] faces = [318, 422, 526, 630, 734, 836];
+        Color[] marks = [Color.Cyan, Color.Yellow, Color.Lime, Color.Orange, Color.White, Color.Pink];
+        using var before = new Bitmap(1482, 1151);
+        using var after = new Bitmap(1482, 1151);
+        using var collapsed = Graphics.FromImage(before);
+        using var expanded = Graphics.FromImage(after);
+        collapsed.Clear(Color.Navy);
+        expanded.Clear(Color.Navy);
+        expanded.FillRectangle(Brushes.SaddleBrown, UndoTray.Slot(board, 0).X - 4, 300,
+            UndoTray.Slot(board, 1).Right - UndoTray.Slot(board, 0).X + 8, 640);
+        for (int i = 0; i < faces.Length; i++)
+        {
+            using var brush = new SolidBrush(marks[i]);
+            expanded.FillRectangle(brush, UndoTray.Slot(board, 0, faces[i]));
+            expanded.FillRectangle(brush, UndoTray.Slot(board, 1, faces[i]));
+        }
+        collapsed.FillRectangle(Brushes.Cyan, UndoTray.Slot(board, 0));
+        collapsed.FillRectangle(Brushes.Cyan, UndoTray.Slot(board, 1));
+
+        var collapsedImage = new PixelImage(before);
+        var expandedImage = new PixelImage(after);
+        int[] tops = UndoTray.RowTops(collapsedImage, expandedImage, board);
+        Assert.Equal(faces.Length, tops.Length);
+        for (int depth = 1; depth <= faces.Length; depth++)
+        {
+            Point? click = UndoTray.ClickForDepth(collapsedImage, expandedImage, board, depth);
+            Assert.NotNull(click);
+            Assert.True(UndoTray.Slot(board, 0, faces[depth - 1]).Contains(click.Value),
+                $"depth {depth} click {click} missed the face at {faces[depth - 1]}");
+        }
+    }
+
+    [Fact]
+    public void UndoRowPitchMatchesMeasuredHistorySpacing()
+    {
+        // 1482px client: history row tops were 104px apart. Integer 70/1000 lands on 103.
+        Assert.Equal(103, UndoTray.RowPitch(new Rectangle(0, 0, 1482, 900)));
+    }
+
+    [Fact]
     public void UndoWheelSitsOnTheRightThumbnailOfTheOpenHistoryRow()
     {
         Rectangle board = new(0, 195, 1500, 808);

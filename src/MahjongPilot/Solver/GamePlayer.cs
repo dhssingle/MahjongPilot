@@ -901,11 +901,11 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
             if (!retriedClick && remaining > 1 && chain.Length == remaining && chain[^1].Last is { } oldest)
             {
                 sought = true;
-                Point? older = SeekUndoRow(collapsed, expanded, board, oldest, remaining);
-                if (older is not null)
+                UndoSelection? older = SeekUndoRow(collapsed, expanded, board, oldest, remaining);
+                if (older is { } hit)
                 {
-                    clickAt = older.Value;
-                    batch = remaining;
+                    clickAt = hit.Point;
+                    batch = hit.Pairs;
                     Console.WriteLine($"Undo {batch} pairs at once, back through the earlier pair.");
                 }
             }
@@ -1016,74 +1016,29 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
         return null;
     }
 
-    // The open list shows the newest pair on top. Scrolling the wheel reaches older pairs.
-    // Clicking one restores that pair and every newer pair above it.
-    private Point? SeekUndoRow(PixelImage collapsed, PixelImage opened, Rectangle board, Move target, int depth)
+    // The open list shows the newest pair on top. Clicking one restores that pair
+    // and every newer pair above it. The wheel is not used: over the board it zooms
+    // the tiles, and the oldest on-screen row already reaches the button well.
+    private UndoSelection? SeekUndoRow(PixelImage collapsed, PixelImage opened, Rectangle board, Move target, int depth)
     {
         int[] tops = UndoTray.RowTops(collapsed, opened, board);
-        int scrolled = 0;
-        Point? matched = UndoTray.ClickConfirmed(opened, board, tops, target, settings.Style, depth, scrolled);
-        if (matched is not null) return matched;
+        if (tops.Length == 0 || depth < 1) return null;
+        int pairs = Math.Min(depth, tops.Length);
+        Point? matched = UndoTray.ClickConfirmed(opened, board, tops, target, settings.Style, pairs, 0);
+        if (matched is not null) return new UndoSelection(matched.Value, pairs);
+
         bool canMatch = target.First.Pattern.Length > 0 && target.Second.Pattern.Length > 0;
-        if (!canMatch)
-            return UndoTray.ClickForDepth(collapsed, opened, board, depth);
-        int index = UndoTray.VisibleIndex(depth, scrolled);
-        if (tops.Length == 0 || (index >= 0 && index < tops.Length)) return null;
-
-        Point anchor = UndoTray.WheelAnchor(board, tops[0]);
-        // Positive notches move this list toward older pairs. Negative notches move back toward the newest.
-        int direction = index >= tops.Length ? 1 : -1;
-        bool flipped = false;
-        var deltas = new List<int>();
-        PixelImage view = opened;
-        int budget = UndoTray.NotchesToReach(depth, tops.Length) + 2;
-        for (int i = 0; i < budget; i++)
+        // The requested pair is still below the window, or its face was not stored.
+        // The oldest visible row undoes that many newest pairs; the next pass continues.
+        if (!canMatch || pairs < depth)
         {
-            CheckStop();
-            desktop.ScrollWheel(window, anchor, direction);
-            using var shot = WaitForFrame();
-            var next = new PixelImage(shot);
-            if (UndoTray.BoardShifted(view, next, board))
-            {
-                desktop.ScrollWheel(window, anchor, -direction);
-                break;
-            }
-            if (!UndoTray.ListMoved(view, next, board, tops))
-            {
-                if (flipped) break;
-                flipped = true;
-                direction = -direction;
-                desktop.ScrollWheel(window, anchor, direction);
-                using var retry = WaitForFrame();
-                next = new PixelImage(retry);
-                if (UndoTray.BoardShifted(view, next, board))
-                {
-                    desktop.ScrollWheel(window, anchor, -direction);
-                    break;
-                }
-                if (!UndoTray.ListMoved(view, next, board, tops)) break;
-                // The wheel sign was opposite the first guess, so the notch count no longer
-                // names a history depth. Put the list back and undo one pair instead.
-                deltas.Add(direction);
-                break;
-            }
-            deltas.Add(direction);
-            scrolled += direction;
-            view = next;
-            tops = UndoTray.RowTops(collapsed, view, board);
-            if (tops.Length > 0) anchor = UndoTray.WheelAnchor(board, tops[0]);
-            Point? match = UndoTray.ClickConfirmed(view, board, tops, target, settings.Style, depth, scrolled);
-            if (match is not null) return match;
-            index = UndoTray.VisibleIndex(depth, scrolled);
-            if (index >= 0 && index < tops.Length) break;
-            direction = index >= tops.Length ? 1 : -1;
+            Point? visible = UndoTray.ClickForDepth(collapsed, opened, board, pairs);
+            return visible is null ? null : new UndoSelection(visible.Value, pairs);
         }
-
-        for (int i = deltas.Count - 1; i >= 0; i--)
-            desktop.ScrollWheel(window, anchor, -deltas[i]);
-        if (deltas.Count > 0) WaitMs(120);
         return null;
     }
+
+    private readonly record struct UndoSelection(Point Point, int Pairs);
 
     private PixelImage WaitForUndoTraySettled(PixelImage previous, Rectangle board)
     {
