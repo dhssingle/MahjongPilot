@@ -4,29 +4,41 @@ using MahjongPilot.Recognition;
 
 namespace MahjongPilot.Solver;
 
-internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, Settings settings, CancellationToken token, RunControl? control = null)
+internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, Settings settings, CancellationToken token, RunControl? control = null, DeadEndMemory? carriedMemory = null, Dictionary<ulong, int>? carriedExhausted = null)
 {
     private readonly HudReader hudReader = new();
     private readonly BoardReader boardReader = new();
-    private int applied, backtracks, rereads, consecutiveSkips;
-    private int lastRollbackTargetPairs, totalUndonePairs, rootReplanResets;
+    private int applied, rereads, consecutiveSkips, undoRescues;
     private Face[] lightningPreview = [];
     private MovePlanner.SuitGroup lastScoreSuit;
-    private readonly DeadEndMemory deadEndMemory = new();
+    private readonly DeadEndMemory deadEndMemory = carriedMemory ?? new();
     private readonly List<Point> knownSlots = [];
     private int slotScale;
-    private readonly Dictionary<ulong, int> exhaustedBoards = [];
+    private readonly Dictionary<ulong, int> exhaustedBoards = carriedExhausted ?? [];
     private readonly Dictionary<(Point First, Point Second), (Rgb[] First, Rgb[] Second)> rejectedPairs = [];
 
     public int AppliedMoves => applied;
     public string? StopReason { get; private set; }
+    public bool RestartRequested { get; private set; }
+    public DeadEndMemory DeadEnds => deadEndMemory;
+    public Dictionary<ulong, int> ExhaustedBoards => exhaustedBoards;
+
+    internal static bool ShouldRestartAfterUndos(int restartsUsed, int restartLimit = 10)
+        => restartsUsed < restartLimit;
 
     public int Run()
     {
-        using var screenshot = desktop.Capture(window);
-        var image = new PixelImage(screenshot);
-        var hud = hudReader.Read(image, settings.Mode, token)
-            ?? throw new InvalidOperationException("Could not confirm the game HUD. Open a board and close menus or dialogs.");
+        PixelImage image = null!;
+        Hud? hud = null;
+        for (int attempt = 0; hud is null && attempt < 4; attempt++)
+        {
+            using var screenshot = desktop.Capture(window);
+            image = new PixelImage(screenshot);
+            hud = hudReader.Read(image, settings.Mode, token);
+            if (hud is null) WaitMs(180);
+        }
+        if (hud is null)
+            throw new InvalidOperationException("Could not confirm the game HUD. Open a board and close menus or dialogs.");
         var state = ReadBoard(image, hud);
         if (settings.DryRun)
         {
@@ -147,31 +159,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                     }
                 }
                 MarkBoardExhausted(branch, state);
-                int maxUndoneCap = Math.Max(settings.Backtracks * 4, 160);
-                if (settings.Backtracks <= backtracks || history.Count == 1 || totalUndonePairs >= maxUndoneCap)
-                    return Stop("No further reliable matching pair was found.");
-
-                int availableDepth = history.Count - 1;
-                var (stepsToUndo, nextTarget) = DeadEndMemory.PlanRollbackSteps(
-                    availableDepth, lastRollbackTargetPairs, state.Hud.Mode);
-                lastRollbackTargetPairs = nextTarget;
-                var restored = Rollback(state, history, stepsToUndo, out int actualUndone);
-                if (restored is null) return Stop("The previous pair could not be verified after undo.");
-
-                backtracks++;
-                totalUndonePairs += actualUndone;
-                consecutiveSkips = 0;
-                lastScoreSuit = MovePlanner.SuitGroup.Unknown;
-                state = restored;
-                Branch targetBranch = history.Peek();
-                targetBranch.Refresh(state.Moves);
-                if (targetBranch.Next() is null && history.Count == 1 && state.Moves.Length > 1 && rootReplanResets < 3)
-                {
-                    rootReplanResets++;
-                    targetBranch.ResetForReplan(state.Moves);
-                }
-                Console.WriteLine($"Verified rollback #{backtracks}: undid {actualUndone} pairs ({actualUndone * 2} tiles, target {nextTarget} pairs); recorded {deadEndMemory.LastPairedTileCount} paired + {deadEndMemory.LastRelatedTileCount} related tiles.");
-                continue;
+                return RestartInsteadOfUndo(state, "No further reliable matching pair was found.");
             }
 
             using var current = desktop.Capture(window);
@@ -192,17 +180,15 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                 // challenge while 继续游戏 was still on screen.
                 if (hudReader.ReadNoMovesDialog(before, token).Present)
                 {
-                    Console.WriteLine("No more matches on the board. Undoing.");
-                    branch.Refresh([]);
-                    continue;
+                    Console.WriteLine("No more matches on the board. Restarting the challenge.");
+                    return RestartInsteadOfUndo(state, "No further reliable matching pair was found.");
                 }
                 return Stop("The HUD could not be verified before the planned move.");
             }
             if (HudReader.LooksLikeNoMovesPanel(before) && hudReader.ReadNoMovesDialog(before, token).Present)
             {
-                Console.WriteLine("No more matches on the board. Undoing.");
-                branch.Refresh([]);
-                continue;
+                Console.WriteLine("No more matches on the board. Restarting the challenge.");
+                return RestartInsteadOfUndo(state, "No further reliable matching pair was found.");
             }
             if (!SameProgress(live, state.Hud)
                 || !hinted && (!LooksLikeSameFace(state.Image, before, move.First) || !LooksLikeSameFace(state.Image, before, move.Second)))
@@ -306,9 +292,8 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                 bool progress = currentHud is not null && Accepted(live, currentHud);
                 if (HudReader.LooksLikeNoMovesPanel(retryImage) && hudReader.ReadNoMovesDialog(retryImage, token).Present)
                 {
-                    Console.WriteLine("No more matches on the board. Undoing.");
-                    branch.Refresh([]);
-                    continue;
+                    Console.WriteLine("No more matches on the board. Restarting the challenge.");
+                    return RestartInsteadOfUndo(state, "No further reliable matching pair was found.");
                 }
                 // A selection highlight changes tile pixels without removing them. No tray change
                 // and no HUD progress means the click did not match; skip it instead of stopping.
@@ -325,9 +310,8 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                     {
                         if (HudReader.LooksLikeNoMovesPanel(retryImage) && hudReader.ReadNoMovesDialog(retryImage, token).Present)
                         {
-                            Console.WriteLine("No more matches on the board. Undoing.");
-                            branch.Refresh([]);
-                            continue;
+                            Console.WriteLine("No more matches on the board. Restarting the challenge.");
+                            return RestartInsteadOfUndo(state, "No further reliable matching pair was found.");
                         }
                         return Stop($"The game did not confirm the pair ({move.A.X},{move.A.Y}) + ({move.B.X},{move.B.Y}).");
                     }
@@ -388,7 +372,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
             }
 
         }
-        return Stop("No solution was found in the explored moves.");
+        return RestartInsteadOfUndo(state, "No solution was found in the explored moves.");
     }
 
     private bool CommitConfirmedMove(Move move, Hud live, Hud next, PixelImage after,
@@ -843,7 +827,9 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
         using var originalFrame = desktop.Capture(window);
         var collapsed = new PixelImage(originalFrame);
         var dialog = hudReader.ReadNoMovesDialog(collapsed, token);
-        if (dialog.Present)
+        // OCR often misses this card. The white heading on the teal panel is enough to know it is in the way.
+        bool covered = dialog.Present || HudReader.LooksLikeNoMovesPanel(collapsed);
+        if (covered)
         {
             Point resume = dialog.ContinueButton
                 ?? new Point(collapsed.Width * 38 / 100, collapsed.Height * 62 / 100);
@@ -855,7 +841,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
 
         // Record all currently visible paired tiles & their up/down/left/right neighbors on the unobstructed dead-end board.
         bool allowGold = deadState.Hud.Mode is GameMode.GoldenTiles or GameMode.Auto;
-        BoardView deadBoard = dialog.Present || deadState.Board.Faces.Length == 0
+        BoardView deadBoard = covered || deadState.Board.Faces.Length == 0
             ? boardReader.Read(collapsed, board, settings.Theme, settings.Style, token,
                 deadState.Hud.ThemeSampleY, deadState.Hud.Counters, allowGold: allowGold)
             : deadState.Board;
@@ -867,41 +853,54 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
 
         int stepsTarget = requestedSteps;
         bool retriedClick = false;
+        bool listOpen = false;
         while (history.Count > 1 && actualUndone < stepsTarget)
         {
             int remaining = stepsTarget - actualUndone;
-            Branch[] chain = history.Skip(1).Take(remaining)
-                .Where(b => b.Last is not null && b.Before is not null).ToArray();
-
-            desktop.Click(window, UndoTray.Button(board));
+            if (!listOpen)
+                desktop.Click(window, UndoTray.Button(board));
+            listOpen = false;
             PixelImage? expanded = null;
-            Point? newest = null;
-            Rectangle slot0 = UndoTray.Slot(board, 0);
-            int slotCenterY = slot0.Y + slot0.Height / 2;
-            for (int attempt = 0; attempt < 4 && newest is null; attempt++)
+            int bestRows = 0;
+            int stableRows = 0;
+            int wantedRows = Math.Min(Math.Max(remaining, 1), UndoTray.VisiblePage);
+            for (int attempt = 0; attempt < 8; attempt++)
             {
                 using var showing = WaitForFrame();
                 var image = new PixelImage(showing);
-                newest = UndoTray.FindNewest(collapsed, image, board);
-                if (newest is not null && attempt < 2
-                    && Math.Abs(newest.Value.Y - slotCenterY) <= 3
-                    && !UndoTray.Changed(collapsed, image, board)
-                    && UndoTray.RowTops(collapsed, image, board).Length <= 1)
+                int rows = UndoTray.RowTops(collapsed, image, board).Length;
+                if (rows > bestRows)
                 {
-                    newest = null;
-                    continue;
+                    bestRows = rows;
+                    stableRows = 0;
+                    expanded = image;
                 }
-                if (newest is not null) expanded = image;
+                else if (rows == bestRows && rows > 0)
+                {
+                    stableRows++;
+                    expanded = image;
+                }
+                if (stableRows >= 2 && rows >= wantedRows) break;
+                if (stableRows >= 2 && attempt >= 5 && rows >= 1) break;
             }
-            if (expanded is null || newest is null) return null;
+            if (expanded is null) return null;
+            Point? newest = UndoTray.FindNewest(collapsed, expanded, board);
+            if (newest is null) return null;
 
+            int reliable = 0;
+            foreach (Branch olderBranch in history.Skip(1))
+            {
+                if (olderBranch.Last is null || olderBranch.Before is null) break;
+                reliable++;
+            }
+            int depth = Math.Min(remaining, reliable);
             int batch = 1;
             Point clickAt = newest.Value;
             bool sought = false;
-            if (!retriedClick && remaining > 1 && chain.Length == remaining && chain[^1].Last is { } oldest)
+            if (!retriedClick && depth > 1)
             {
                 sought = true;
-                UndoSelection? older = SeekUndoRow(collapsed, expanded, board, oldest, remaining);
+                UndoSelection? older = SeekUndoRow(collapsed, expanded, board, depth);
                 if (older is { } hit)
                 {
                     clickAt = hit.Point;
@@ -944,7 +943,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
 
             PixelImage? verifiedFrame = null;
             PixelImage? lastImage = null;
-            int maxAttempts = batch > 1 ? 16 : 10;
+            int maxAttempts = Math.Clamp(8 + batch, 10, 24);
             for (int attempt = 0; attempt < maxAttempts; attempt++)
             {
                 using var frame = WaitForFrame();
@@ -976,13 +975,17 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
             }
             if (verifiedFrame is null)
             {
-                if (!retriedClick && lastImage is not null
-                    && !UndoTray.Changed(collapsed, lastImage, board)
-                    && BoardGridDiff(collapsed, lastImage, board) <= 5)
+                bool boardSame = lastImage is not null && BoardGridDiff(collapsed, lastImage, board) <= 5;
+                if (!retriedClick && boardSame)
                 {
+                    // Opening the list changes the well even when the click misses a row.
+                    // Leave that list open and click the row again.
                     retriedClick = true;
+                    listOpen = lastImage is not null && UndoTray.RowTops(collapsed, lastImage, board).Length > 1;
                     continue;
                 }
+                if (lastImage is not null && UndoTray.RowTops(collapsed, lastImage, board).Length > 1)
+                    desktop.Click(window, UndoTray.Button(board));
                 return null;
             }
 
@@ -1008,7 +1011,9 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
             if (parent.Next() is null && history.Count > 1)
             {
                 collapsed = settled;
-                stepsTarget = actualUndone + 1;
+                // The planned chunk is still a dead end. Take another visible page.
+                // Adding one pair here made every later click undo only the newest row.
+                stepsTarget = actualUndone + FollowUpUndo(history.Count - 1);
                 continue;
             }
             return replannedState;
@@ -1016,26 +1021,81 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
         return null;
     }
 
-    // The open list shows the newest pair on top. Clicking one restores that pair
-    // and every newer pair above it. The wheel is not used: over the board it zooms
-    // the tiles, and the oldest on-screen row already reaches the button well.
-    private UndoSelection? SeekUndoRow(PixelImage collapsed, PixelImage opened, Rectangle board, Move target, int depth)
+    // The open list shows the newest pair on top. Clicking a lower row restores that
+    // pair and every newer pair above it. When the target is below the window, the
+    // wheel stays on a history tile so the board does not zoom.
+    private UndoSelection? SeekUndoRow(PixelImage collapsed, PixelImage opened, Rectangle board, int depth)
     {
-        int[] tops = UndoTray.RowTops(collapsed, opened, board);
+        PixelImage view = opened;
+        int[] tops = UndoTray.RowTops(collapsed, view, board);
         if (tops.Length == 0 || depth < 1) return null;
-        int pairs = Math.Min(depth, tops.Length);
-        Point? matched = UndoTray.ClickConfirmed(opened, board, tops, target, settings.Style, pairs, 0);
-        if (matched is not null) return new UndoSelection(matched.Value, pairs);
+        int scrolled = depth > tops.Length
+            ? ScrollTowardOlder(collapsed, ref view, ref tops, board, depth)
+            : 0;
+        var (pairs, row) = BulkUndoTarget(depth, tops.Length, scrolled);
+        if (pairs < 1 || (uint)row >= (uint)tops.Length) return null;
+        return new UndoSelection(UndoTray.SlotCenter(board, tops[row]), pairs);
+    }
 
-        bool canMatch = target.First.Pattern.Length > 0 && target.Second.Pattern.Length > 0;
-        // The requested pair is still below the window, or its face was not stored.
-        // The oldest visible row undoes that many newest pairs; the next pass continues.
-        if (!canMatch || pairs < depth)
+    internal static int FollowUpUndo(int historyLeft)
+    {
+        if (historyLeft <= 0) return 0;
+        int half = (historyLeft + 1) / 2;
+        return Math.Min(historyLeft, Math.Max(UndoTray.VisiblePage, half));
+    }
+
+    // `scrolled` is how many newer pairs the wheel has moved off the top of the list.
+    internal static (int Pairs, int Row) BulkUndoTarget(int depth, int visible, int scrolled)
+    {
+        if (visible <= 0 || depth < 1) return (0, 0);
+        int pairs = Math.Min(depth, scrolled + visible);
+        int row = pairs - scrolled - 1;
+        if ((uint)row >= (uint)visible)
         {
-            Point? visible = UndoTray.ClickForDepth(collapsed, opened, board, pairs);
-            return visible is null ? null : new UndoSelection(visible.Value, pairs);
+            row = visible - 1;
+            pairs = Math.Min(depth, scrolled + visible);
         }
-        return null;
+        return (pairs, row);
+    }
+
+    private int ScrollTowardOlder(PixelImage collapsed, ref PixelImage view, ref int[] tops, Rectangle board, int depth)
+    {
+        int scrolled = 0;
+        int direction = -1;
+        bool flipped = false;
+        int budget = Math.Min(24, Math.Max(0, depth - tops.Length));
+        for (int i = 0; i < budget; i++)
+        {
+            CheckStop();
+            if (tops.Length == 0 || scrolled + tops.Length >= depth) break;
+            Point anchor = UndoTray.WheelAnchor(board, tops[0]);
+            if (!UndoTray.FaceUnder(view, board, anchor))
+            {
+                anchor = UndoTray.SlotCenter(board, tops[0]);
+                if (!UndoTray.FaceUnder(view, board, anchor)) break;
+            }
+            desktop.ScrollWheel(window, anchor, direction);
+            WaitMs(150);
+            using var shot = desktop.Capture(window);
+            var next = new PixelImage(shot);
+            if (UndoTray.BoardShifted(view, next, board))
+            {
+                desktop.ScrollWheel(window, anchor, -direction);
+                WaitMs(150);
+                break;
+            }
+            if (!UndoTray.ListMoved(view, next, board, tops))
+            {
+                if (flipped) break;
+                flipped = true;
+                direction = -direction;
+                continue;
+            }
+            scrolled++;
+            view = next;
+            tops = UndoTray.RowTops(collapsed, view, board);
+        }
+        return scrolled;
     }
 
     private readonly record struct UndoSelection(Point Point, int Pairs);
@@ -1090,6 +1150,34 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                     ? after.Progress > before.Progress
                     : after.Score > before.Score || after.Progress > before.Progress;
 
+    // A missed undo used to end the challenge even when pairs were still on the board.
+    internal static bool ResumeAfterUnverifiedUndo(int liveMoves, int rescues)
+        => liveMoves > 0 && rescues < 3;
+
+    private bool ResumeFromLiveBoard(Stack<Branch> history, ref State state)
+    {
+        using var shot = desktop.Capture(window);
+        var image = new PixelImage(shot);
+        if (hudReader.Read(image, state.Hud.Mode, token, state.Hud) is not { } hud) return false;
+        rejectedPairs.Clear();
+        var live = ReadBoard(image, hud, recovery: true);
+        if (ClearSelection(live))
+        {
+            using var cleared = desktop.Capture(window);
+            image = new PixelImage(cleared);
+            hud = hudReader.Read(image, state.Hud.Mode, token, hud) ?? hud;
+            live = ReadBoard(image, hud, recovery: true);
+        }
+        if (!ResumeAfterUnverifiedUndo(live.Moves.Length, undoRescues)) return false;
+        undoRescues++;
+        consecutiveSkips = 0;
+        history.Clear();
+        history.Push(new Branch(live.Hud, live.Moves, live.Board.TileWidth));
+        state = live;
+        Console.WriteLine($"Undo was not verified. Continuing with {live.Moves.Length} pairs still on the board.");
+        return true;
+    }
+
     internal static bool IsRestoredFaceMatch(PixelImage current, Face tile, Rgb[] prior)
     {
         Rgb[] cur = Sample(current, tile);
@@ -1142,6 +1230,52 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
         for (int x = 1; x <= 7; x++)
             result[(y - 1) * 7 + x - 1] = image[rect.Left + rect.Width * x / 8, rect.Top + rect.Height * y / 8];
         return result;
+    }
+
+    private void RememberVisibleDeadEnd(State state)
+    {
+        if (deadEndMemory.HasRecords && applied == 0) return;
+        try
+        {
+            using var frame = desktop.Capture(window);
+            var image = new PixelImage(frame);
+            var dialog = hudReader.ReadNoMovesDialog(image, token);
+            if (dialog.Present || HudReader.LooksLikeNoMovesPanel(image))
+            {
+                Point resume = dialog.ContinueButton
+                    ?? new Point(image.Width * 38 / 100, image.Height * 62 / 100);
+                Console.WriteLine("No more matches on the board. Continuing, then restarting from the recorded tiles.");
+                desktop.Click(window, resume);
+                using var resumed = WaitForFrame();
+                image = WaitForSettledBoard(new PixelImage(resumed), state.Hud.Board);
+            }
+            bool allowGold = state.Hud.Mode is GameMode.GoldenTiles or GameMode.Auto;
+            BoardView deadBoard = boardReader.Read(image, state.Hud.Board, settings.Theme, settings.Style, token,
+                state.Hud.ThemeSampleY, state.Hud.Counters, allowGold: allowGold);
+            deadEndMemory.RecordDeadEnd(deadBoard, state.Hud.Board, state.Hud.Mode);
+        }
+        catch (GameWindowFocusException)
+        {
+            // The navigator restores the window before it starts the challenge again.
+        }
+    }
+
+    private int RestartInsteadOfUndo(State state, string reason)
+    {
+        RememberVisibleDeadEnd(state);
+        Console.WriteLine($"Recorded {deadEndMemory.LastPairedTileCount} paired + {deadEndMemory.LastRelatedTileCount} related tiles before restarting.");
+        return GiveUp(reason);
+    }
+
+    private int GiveUp(string reason)
+    {
+        if (applied > 0 || deadEndMemory.HasRecords)
+        {
+            RestartRequested = true;
+            StopReason = reason;
+            return 2;
+        }
+        return Stop(reason);
     }
 
     private int Stop(string reason)

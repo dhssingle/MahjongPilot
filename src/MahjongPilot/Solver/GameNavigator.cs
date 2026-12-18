@@ -23,45 +23,194 @@ internal sealed class GameNavigator(
         ThrowIfStopped();
         WaitForDealtTiles(mode, settings);
         WaitForBoardSettled(mode, settings);
-        using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
-        budget.CancelAfter(TimeSpan.FromMinutes(10));
         int moves = 0;
+        int restarts = 0;
+        int focusRecoveries = 0;
+        int introRetries = 0;
+        var recorded = new DeadEndMemory();
+        var exhausted = new Dictionary<ulong, int>();
         GamePlayer? activePlayer = null;
         try
         {
-            while (moves < settings.MaxMoves)
+            while (true)
             {
-                budget.Token.ThrowIfCancellationRequested();
-                var (position, screen) = Observe();
-                if (hud.IsWin(screen.Image, mode, budget.Token)) return (0, moves, null);
-                activePlayer = new GamePlayer(desktop, position, settings with
-                {
-                    Mode = mode,
-                    DryRun = false,
-                    MaxMoves = settings.MaxMoves - moves
-                }, budget.Token, control);
+                using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+                budget.CancelAfter(TimeSpan.FromMinutes(10));
+                int exitCode;
                 try
                 {
-                    int exitCode = activePlayer.Run();
-                    return (exitCode, moves + activePlayer.AppliedMoves, exitCode == 0 ? null : activePlayer.StopReason);
+                    budget.Token.ThrowIfCancellationRequested();
+                    var (position, screen) = Observe();
+                    if (screen.StartChallenge() is { } intro)
+                    {
+                        Console.WriteLine("Starting the challenge.");
+                        desktop.Click(position, GameScreen.Center(intro));
+                        WaitMs(700);
+                        continue;
+                    }
+                    if (hud.Read(screen.Image, mode, budget.Token) is null
+                        && !screen.HasLeavePrompt()
+                        && GameScreen.StartButton(screen.Image) is { } introButton)
+                    {
+                        Console.WriteLine("Starting the challenge.");
+                        desktop.Click(position, GameScreen.Center(introButton));
+                        WaitMs(700);
+                        continue;
+                    }
+                    if (hud.IsWin(screen.Image, mode, budget.Token)) return (0, moves, null);
+                    // Each deal gets a full move budget. Earlier attempts are a different shuffle of the same layout.
+                    activePlayer = new GamePlayer(desktop, position, settings with
+                    {
+                        Mode = mode,
+                        DryRun = false,
+                        MaxMoves = settings.MaxMoves
+                    }, budget.Token, control, recorded, exhausted);
+                    exitCode = activePlayer.Run();
+                    moves += activePlayer.AppliedMoves;
+                    if (exitCode == 0) return (0, moves, null);
+                }
+                catch (InvalidOperationException ex) when (ex.Message.Contains("game HUD", StringComparison.Ordinal))
+                {
+                    activePlayer = null;
+                    if (++introRetries >= 3)
+                        return (2, moves, ex.Message);
+                    Console.WriteLine("The challenge intro is still open. Starting the game.");
+                    WaitForDealtTiles(mode, settings);
+                    WaitForBoardSettled(mode, settings);
+                    continue;
                 }
                 catch (GameWindowFocusException) when (activate)
                 {
-                    moves += activePlayer.AppliedMoves;
+                    moves += activePlayer?.AppliedMoves ?? 0;
                     activePlayer = null;
+                    if (++focusRecoveries >= 8)
+                        return (2, moves, "The game window could not keep focus.");
                     RestoreForeground(budget.Token);
-                    // Input may have ended between the two clicks. Read the current
-                    // board again, and let the player clear any lingering selection.
                     WaitMs(350);
+                    continue;
                 }
+                catch (OperationCanceledException) when (budget.IsCancellationRequested && !token.IsCancellationRequested)
+                {
+                    control?.Check();
+                    return (2, moves + (activePlayer?.AppliedMoves ?? 0), "Timed out after 10 minutes.");
+                }
+
+                if (activePlayer.RestartRequested
+                    && GamePlayer.ShouldRestartAfterUndos(restarts, settings.Restarts))
+                {
+                    restarts++;
+                    Console.WriteLine($"The board is stuck. Restarting attempt {restarts} of {settings.Restarts} from the recorded tile patterns.");
+                    try
+                    {
+                        RestartSameChallenge(mode, settings);
+                    }
+                    catch (GameWindowFocusException) when (activate)
+                    {
+                        RestoreForeground(token);
+                        try
+                        {
+                            RestartSameChallenge(mode, settings);
+                        }
+                        catch (InvalidOperationException ex)
+                        {
+                            return (exitCode, moves, activePlayer.StopReason ?? ex.Message);
+                        }
+                    }
+                    catch (InvalidOperationException ex)
+                    {
+                        return (exitCode, moves, activePlayer.StopReason ?? ex.Message);
+                    }
+                    continue;
+                }
+                return (exitCode, moves, activePlayer.StopReason);
             }
-            return (2, moves, "Reached maximum move limit.");
         }
-        catch (OperationCanceledException) when (budget.IsCancellationRequested && !token.IsCancellationRequested)
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
         {
             control?.Check();
             return (2, moves + (activePlayer?.AppliedMoves ?? 0), "Timed out after 10 minutes.");
         }
+    }
+
+    private void RestartSameChallenge(GameMode mode, Settings settings)
+    {
+        InvalidOperationException? last = null;
+        for (int pass = 0; pass < 2; pass++)
+        {
+            try
+            {
+                ReopenChallenge(mode, settings);
+                return;
+            }
+            catch (InvalidOperationException ex)
+            {
+                last = ex;
+                Console.WriteLine(ex.Message);
+                DismissNoMovesDialog();
+            }
+        }
+        throw last!;
+    }
+
+    private void ReopenChallenge(GameMode mode, Settings settings)
+    {
+        bool reopened = false;
+        int backs = 0;
+        for (int attempt = 0; attempt < 12; attempt++)
+        {
+            DismissNoMovesDialog();
+            var (position, screen) = Observe();
+            if (screen.HasLeavePrompt() && screen.ConfirmLeave() is { } confirm)
+            {
+                Console.WriteLine("Confirming the leave, then opening the same challenge again.");
+                desktop.Click(position, GameScreen.Center(confirm));
+                WaitMs(900);
+                continue;
+            }
+            if (screen.StartChallenge() is { } start)
+            {
+                desktop.Click(position, GameScreen.Center(start));
+                reopened = true;
+                WaitMs(700);
+                break;
+            }
+            if (ChallengeCalendar.FindModeCard(screen, mode) is { } card)
+            {
+                Console.WriteLine("Reopening the same challenge card.");
+                desktop.Click(position, GameScreen.Center(card));
+                reopened = true;
+                WaitMs(700);
+                continue;
+            }
+            if (reopened && ShowsBoard(screen, mode)) break;
+            // One or two backs leave the board for the day's cards. Further backs exit Daily Challenges.
+            if (backs < 2 && ShowsBoard(screen, mode) && screen.Back() is { } back)
+            {
+                backs++;
+                Console.WriteLine("Leaving the unfinished board to replay the same challenge.");
+                desktop.Click(position, GameScreen.Center(back));
+                WaitMs(900);
+                continue;
+            }
+            WaitMs(400);
+        }
+        if (!reopened)
+            throw new InvalidOperationException("Could not reopen the same daily challenge.");
+        WaitForDealtTiles(mode, settings);
+        WaitForBoardSettled(mode, settings);
+    }
+
+    private void DismissNoMovesDialog()
+    {
+        var (position, screen) = Observe();
+        bool named = screen.BlockingPrompt == "没有更多的匹配";
+        bool panel = HudReader.LooksLikeNoMovesPanel(screen.Image);
+        if (!named && !panel) return;
+        Point resume = screen.ContinueGame() is { } button
+            ? GameScreen.Center(button)
+            : new Point(screen.Image.Width * 38 / 100, screen.Image.Height * 62 / 100);
+        desktop.Click(position, resume);
+        WaitMs(550);
     }
 
     private void WaitForDealtTiles(GameMode mode, Settings settings)
@@ -112,9 +261,20 @@ internal sealed class GameNavigator(
     {
         var sw = Stopwatch.StartNew();
         PixelImage? previous = null;
+        int starts = 0;
         while (sw.Elapsed.TotalSeconds < 6)
         {
-            var (_, screen) = Observe();
+            var (position, screen) = Observe();
+            if (screen.StartChallenge() is { } intro && starts < 3)
+            {
+                starts++;
+                Console.WriteLine("Starting the challenge.");
+                desktop.Click(position, GameScreen.Center(intro));
+                previous = null;
+                sw.Restart();
+                WaitMs(650);
+                continue;
+            }
             if (hud.Read(screen.Image, mode, token) is { } state && !HasWhiteBanner(screen.Image, state.Board))
             {
                 if (previous is not null && previous.Width == screen.Image.Width && previous.Height == screen.Image.Height)
@@ -207,10 +367,12 @@ internal sealed class GameNavigator(
             var (position, screen) = Observe();
             if (expected(screen)) return screen;
             Rectangle? backButton = allowLeave ? screen.Back() : null;
+            Rectangle? cancelIntro = screen.StartChallenge() is not null
+                ? screen.Locate("取消", screen.Area(0.45, 0.45, 0.85, 0.78)) : null;
             Rectangle? button = !allowLeave
-                ? screen.ResultDismiss() ?? screen.ContinueGame()
+                ? screen.ResultDismiss() ?? screen.ContinueGame() ?? cancelIntro
                 : screen.HasLeavePrompt() ? screen.ConfirmLeave()
-                : screen.ResultDismiss() ?? screen.ContinueGame() ?? screen.ConfirmLeave() ?? backButton;
+                : screen.ResultDismiss() ?? screen.ContinueGame() ?? screen.ConfirmLeave() ?? cancelIntro ?? backButton;
             bool clickedBack = backButton.HasValue && button == backButton;
             if (button is null)
             {

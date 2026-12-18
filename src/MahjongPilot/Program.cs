@@ -14,10 +14,10 @@ if (args.Length == 0 || args is ["--help"] or ["-h"])
           recognize <board.png> [--theme THEME] [--style STYLE] [--mode MODE]
           play [--dry-run] [--activate | --no-activate] [--timeout-seconds N]
                [--theme THEME] [--style STYLE] [--mode MODE]
-               [--max-moves N] [--backtracks N] [--hints]
+               [--max-moves N] [--backtracks N] [--restarts N] [--hints]
           daily (--all-unfinished | --date YYYY-MM-DD) [--dry-run]
                [--activate | --no-activate] [--timeout-seconds N] [--output DIR]
-               [--theme THEME] [--style STYLE] [--max-moves N] [--backtracks N] [--hints]
+               [--theme THEME] [--style STYLE] [--max-moves N] [--backtracks N] [--restarts N] [--hints]
 
         THEME: auto, tranquility, underwater, autumn-glade, cosmos
         STYLE: auto, standard, large

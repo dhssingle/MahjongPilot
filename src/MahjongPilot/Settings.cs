@@ -3,7 +3,7 @@ using MahjongPilot.Recognition;
 namespace MahjongPilot;
 
 internal sealed record Settings(Theme Theme, TileStyle Style, GameMode Mode, bool DryRun, bool Hints,
-    int MaxMoves, int Backtracks, bool Activate = false, int TimeoutSeconds = 20)
+    int MaxMoves, int Backtracks, bool Activate = false, int TimeoutSeconds = 20, int Restarts = 10)
 {
     public static Settings Parse(string[] args, bool defaultActivate = false)
     {
@@ -12,7 +12,7 @@ internal sealed record Settings(Theme Theme, TileStyle Style, GameMode Mode, boo
         GameMode mode = GameMode.Auto;
         bool dryRun = false, hints = false;
         bool? activate = null;
-        int maxMoves = 450, backtracks = 48, timeoutSeconds = 20;
+        int maxMoves = 450, backtracks = 48, timeoutSeconds = 20, restarts = 10;
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         for (int i = 0; i < args.Length; i++)
@@ -53,13 +53,14 @@ internal sealed record Settings(Theme Theme, TileStyle Style, GameMode Mode, boo
                 case "--mode": mode = ReadEnum<GameMode>(value); break;
                 case "--max-moves": maxMoves = ReadInteger(value, 1, 1000, option); break;
                 case "--backtracks": backtracks = ReadInteger(value, 0, 100, option); break;
+                case "--restarts": restarts = ReadInteger(value, 0, 100, option); break;
                 case "--timeout-seconds": timeoutSeconds = ReadInteger(value, 1, 300, option); break;
                 default: throw new ArgumentException($"Unknown option {option}.");
             }
         }
 
         return new Settings(theme, style, mode, dryRun, hints, maxMoves, backtracks,
-            activate ?? (defaultActivate && !dryRun), timeoutSeconds);
+            activate ?? (defaultActivate && !dryRun), timeoutSeconds, restarts);
     }
 
     private static T ReadEnum<T>(string value) where T : struct, Enum

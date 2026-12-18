@@ -14,7 +14,7 @@ internal static class DailyCommand
     private const string Usage = """
         Usage: MahjongPilot daily (--all-unfinished | --date YYYY-MM-DD) [--dry-run]
                [--activate | --no-activate] [--timeout-seconds N] [--output DIR]
-               [--theme THEME] [--style STYLE] [--max-moves N] [--backtracks N] [--hints]
+               [--theme THEME] [--style STYLE] [--max-moves N] [--backtracks N] [--restarts N] [--hints]
         """;
 
     internal sealed record Result(DateOnly Date, GameMode Mode, string? Difficulty, string Status,

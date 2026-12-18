@@ -337,6 +337,33 @@ public sealed class GameTests
     }
 
     [Fact]
+    public void FollowUpUndoTakesAnotherVisiblePage()
+    {
+        Assert.Equal(10, GamePlayer.FollowUpUndo(20));
+        Assert.Equal(6, GamePlayer.FollowUpUndo(8));
+        Assert.Equal(2, GamePlayer.FollowUpUndo(2));
+        Assert.Equal(0, GamePlayer.FollowUpUndo(0));
+    }
+
+    [Fact]
+    public void BulkUndoClicksTheRowThatRestoresTheWholeChunk()
+    {
+        Assert.Equal((6, 5), GamePlayer.BulkUndoTarget(20, 6, 0));
+        Assert.Equal((20, 5), GamePlayer.BulkUndoTarget(20, 6, 14));
+        Assert.Equal((3, 2), GamePlayer.BulkUndoTarget(3, 6, 0));
+        Assert.Equal((0, 0), GamePlayer.BulkUndoTarget(8, 0, 0));
+    }
+
+    [Fact]
+    public void UnverifiedUndoContinuesWhenPairsRemain()
+    {
+        Assert.True(GamePlayer.ResumeAfterUnverifiedUndo(7, 0));
+        Assert.True(GamePlayer.ResumeAfterUnverifiedUndo(1, 2));
+        Assert.False(GamePlayer.ResumeAfterUnverifiedUndo(7, 3));
+        Assert.False(GamePlayer.ResumeAfterUnverifiedUndo(0, 0));
+    }
+
+    [Fact]
     public void UndoRowPitchMatchesMeasuredHistorySpacing()
     {
         // 1482px client: history row tops were 104px apart. Integer 70/1000 lands on 103.
@@ -1506,6 +1533,30 @@ public sealed class GameTests
         var (third, thirdTarget) = DeadEndMemory.PlanRollbackSteps(40, secondTarget, GameMode.DailyClassic);
         Assert.Equal(40, third);
         Assert.True(thirdTarget >= 45);
+    }
+
+    [Fact]
+    public void RepeatedUndosRestartTwiceWhenTilePatternsWereRecorded()
+    {
+        Assert.True(GamePlayer.ShouldRestartAfterUndos(restartsUsed: 0));
+        Assert.True(GamePlayer.ShouldRestartAfterUndos(restartsUsed: 9));
+        Assert.False(GamePlayer.ShouldRestartAfterUndos(restartsUsed: 10));
+        Assert.False(GamePlayer.ShouldRestartAfterUndos(restartsUsed: 3, restartLimit: 3));
+    }
+
+    [Fact]
+    public void NoMovesDialogContinuesInsteadOfEndingTheGame()
+    {
+        using var bitmap = new Bitmap(1482, 1151);
+        var screen = new GameScreen(new PixelImage(bitmap),
+        [
+            [new TextWord("没有更多的匹配", new Rectangle(520, 430, 360, 48))],
+            [new TextWord("继续游戏", new Rectangle(430, 680, 250, 56)), new TextWord("结束游戏", new Rectangle(760, 680, 250, 56))]
+        ]);
+        Assert.Equal("没有更多的匹配", screen.BlockingPrompt);
+        Assert.Equal(new Rectangle(430, 680, 250, 56), screen.ContinueGame());
+        Assert.False(screen.HasLeavePrompt());
+        Assert.Null(screen.ConfirmLeave());
     }
 
     [Fact]

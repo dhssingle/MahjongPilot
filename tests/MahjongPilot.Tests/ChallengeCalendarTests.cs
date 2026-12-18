@@ -186,6 +186,11 @@ public sealed class ChallengeCalendarTests
         Assert.Equal(TimeSpan.FromSeconds(60), all.Navigation);
         Assert.Equal(@"C:\temp\out", all.OutputDirectory);
         Assert.Equal(Theme.Tranquility, all.Settings.Theme);
+        Assert.Equal(10, all.Settings.Restarts);
+
+        var limited = MahjongPilot.Solver.DailyCommand.Parse(
+            ["--date", "2026-12-14", "--restarts", "3"], today);
+        Assert.Equal(3, limited.Settings.Restarts);
 
         var single = MahjongPilot.Solver.DailyCommand.Parse(["--date", "2026-12-14"], today);
         Assert.False(single.AllUnfinished);
