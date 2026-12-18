@@ -9,6 +9,9 @@ internal static class UndoTray
     public static Point Button(Rectangle board)
         => new(board.X + board.Width * 918 / 1000, board.Bottom - board.Width * 14 / 1000);
 
+    // The open list shows six pairs: the newest at the top and the oldest in the well.
+    internal const int VisiblePage = 6;
+
     // Rows sit one tile apart. Newest is the top row; older pairs are below it.
     // A 1482px-wide client measures 104px between row tops. Stepping 75/1000 (111px)
     // from a gap walks a deep click off the face.
@@ -24,6 +27,25 @@ internal static class UndoTray
     // Land on the right thumbnail of a visible history row, clear of the playfield.
     internal static Point WheelAnchor(Rectangle board, int rowTop)
         => SlotCenter(board, rowTop, 1);
+
+    // The wheel zooms when it lands on the blue board. A history tile differs from that blue.
+    internal static bool FaceUnder(PixelImage image, Rectangle board, Point point)
+    {
+        if ((uint)point.X >= (uint)image.Width || (uint)point.Y >= (uint)image.Height) return false;
+        Rectangle slot = Slot(board, 0);
+        int backgroundX = Math.Clamp(slot.X - slot.Width, 0, image.Width - 1);
+        int backgroundY = Math.Clamp(point.Y, 0, image.Height - 1);
+        Rgb background = image[backgroundX, backgroundY];
+        int differ = 0;
+        for (int y = -3; y <= 3; y++)
+        for (int x = -3; x <= 3; x++)
+        {
+            int px = point.X + x, py = point.Y + y;
+            if ((uint)px >= (uint)image.Width || (uint)py >= (uint)image.Height) continue;
+            if (image[px, py].Difference(background) > 32) differ++;
+        }
+        return differ >= 12;
+    }
 
     internal static bool BoardShifted(PixelImage before, PixelImage after, Rectangle board)
     {

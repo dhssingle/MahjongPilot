@@ -363,6 +363,15 @@ public sealed class GameTests
         Rectangle sample = new(0, 20, 200, 120);
         Assert.False(UndoTray.BoardShifted(new PixelImage(still), new PixelImage(trayOnly), sample));
         Assert.True(UndoTray.BoardShifted(new PixelImage(still), new PixelImage(zoomed), sample));
+
+        using var faces = new Bitmap(1000, 800);
+        using var faceGraphics = Graphics.FromImage(faces);
+        faceGraphics.Clear(Color.Navy);
+        Rectangle tray = new(0, 120, 1000, 630);
+        faceGraphics.FillRectangle(Brushes.White, UndoTray.Slot(tray, 1, 280));
+        var trayImage = new PixelImage(faces);
+        Assert.True(UndoTray.FaceUnder(trayImage, tray, UndoTray.WheelAnchor(tray, 280)));
+        Assert.False(UndoTray.FaceUnder(trayImage, tray, new Point(40, 200)));
     }
 
     [Fact]
@@ -1484,25 +1493,19 @@ public sealed class GameTests
     }
 
     [Fact]
-    public void PlanRollbackStepsEscalatesByAtLeastThirtyPercentEachDeadEnd()
+    public void PlanRollbackStepsJumpsByHalfThenKeepsGrowing()
     {
-        var (s1, t1) = DeadEndMemory.PlanRollbackSteps(40, 0, GameMode.DailyClassic);
-        Assert.Equal(12, s1);
-        Assert.Equal(12, t1);
+        var (classic, classicTarget) = DeadEndMemory.PlanRollbackSteps(40, 0, GameMode.DailyClassic);
+        var (timed, timedTarget) = DeadEndMemory.PlanRollbackSteps(40, 0, GameMode.MatchAttack);
+        Assert.Equal((20, 20), (classic, classicTarget));
+        Assert.Equal((classic, classicTarget), (timed, timedTarget));
 
-        int prev = t1;
-        for (int episode = 2; episode <= 5; episode++)
-        {
-            var (steps, target) = DeadEndMemory.PlanRollbackSteps(40, prev, GameMode.DailyClassic);
-            Assert.True(target >= (int)Math.Ceiling(prev * 1.30), $"Episode {episode}: expected >= 30% over {prev}, got {target}");
-            Assert.Equal(Math.Min(40, target), steps);
-            prev = target;
-        }
-        // 12 -> 16 -> 21 -> 28 -> 37, and next clamps to available depth 40.
-        Assert.Equal(37, prev);
-        var (clamped, t6) = DeadEndMemory.PlanRollbackSteps(40, prev, GameMode.DailyClassic);
-        Assert.Equal(40, clamped);
-        Assert.True(t6 >= 49);
+        var (second, secondTarget) = DeadEndMemory.PlanRollbackSteps(40, classicTarget, GameMode.DailyClassic);
+        Assert.Equal(30, second);
+        Assert.Equal(30, secondTarget);
+        var (third, thirdTarget) = DeadEndMemory.PlanRollbackSteps(40, secondTarget, GameMode.DailyClassic);
+        Assert.Equal(40, third);
+        Assert.True(thirdTarget >= 45);
     }
 
     [Fact]

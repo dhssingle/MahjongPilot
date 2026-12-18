@@ -39,18 +39,17 @@ internal sealed class DeadEndMemory
 
     internal static (int StepsToUndo, int NextTargetPairs) PlanRollbackSteps(int availableDepth, int previousTargetPairs, GameMode mode)
     {
+        // One large jump is cheaper than opening the list for every pair, including on a clock.
+        _ = mode;
         if (availableDepth <= 0) return (0, previousTargetPairs);
         if (previousTargetPairs <= 0)
         {
-            bool timed = mode is GameMode.MatchAttack or GameMode.ScoreAttack;
-            int initial = timed
-                ? Math.Max(4, (int)Math.Ceiling(availableDepth * 0.25))
-                : Math.Max(5, (int)Math.Ceiling(availableDepth * 0.30));
-            return (Math.Min(availableDepth, initial), initial);
+            int initial = Math.Min(availableDepth, Math.Max(UndoTray.VisiblePage, (availableDepth + 1) / 2));
+            return (initial, initial);
         }
 
-        int nextTarget = Math.Max(previousTargetPairs + 1, (int)Math.Ceiling(previousTargetPairs * 1.30));
-        return (Math.Min(availableDepth, nextTarget), nextTarget);
+        int grown = Math.Max(previousTargetPairs + UndoTray.VisiblePage, (int)Math.Ceiling(previousTargetPairs * 1.5));
+        return (Math.Min(availableDepth, grown), grown);
     }
 
     public void RecordDeadEnd(BoardView board, Rectangle boardArea, GameMode mode, IEnumerable<(Point A, Point B)>? recentUndoneMoves = null)
