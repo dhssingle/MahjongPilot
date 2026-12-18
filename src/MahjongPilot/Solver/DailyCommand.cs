@@ -172,6 +172,8 @@ internal static class DailyCommand
                         WriteReport("running", null);
                         continue;
                     }
+                    try
+                    {
                     if (card.Availability != ChallengeAvailability.Pending || card.Difficulty is null)
                         throw new InvalidOperationException($"Could not confirm the {mode} challenge on {date:yyyy-MM-dd}.");
 
@@ -222,6 +224,26 @@ internal static class DailyCommand
                         nav.DismissUntil(screen => HasDailyTabs(screen, today), "leaving the unfinished challenge");
                         runControl.Wait(400);
                         cards = Refresh(nav, date);
+                    }
+                    }
+                    catch (InvalidOperationException ex)
+                    {
+                        messages.WriteLine($"Skipped {date:yyyy-MM-dd} {mode}: {ex.Message}");
+                        messages.Flush();
+                        results.Add(new(date, mode, card.Difficulty, "failed", 0, ex.Message));
+                        Directory.CreateDirectory(outputDirectory);
+                        SaveFailure(desktop, handle, outputDirectory, $"{date:yyyy-MM-dd}-{mode}.png");
+                        WriteReport("running", null);
+                        try
+                        {
+                            nav.DismissUntil(screen => HasDailyTabs(screen, today), "returning to the calendar after an interruption");
+                            cards = Refresh(nav, date);
+                        }
+                        catch (InvalidOperationException recover)
+                        {
+                            messages.WriteLine(recover.Message);
+                            messages.Flush();
+                        }
                     }
                 }
             }
