@@ -129,6 +129,17 @@ public sealed class ChallengeCalendarTests
             [new("开始游咙", new(460, 640, 140, 40)), new("取消", new(860, 640, 90, 40))]
         ]);
         Assert.Equal(new Rectangle(460, 640, 140, 40), ocrTypo.StartChallenge());
+
+        using var buttons = new Bitmap(1000, 800);
+        using (var graphics = Graphics.FromImage(buttons))
+        {
+            graphics.Clear(Color.FromArgb(12, 90, 96));
+            graphics.FillRectangle(Brushes.Orange, 340, 430, 150, 54);
+            graphics.FillRectangle(Brushes.Teal, 590, 430, 150, 54);
+        }
+        Assert.NotNull(GameScreen.StartButton(new PixelImage(buttons)));
+        var intro = new GameScreen(new PixelImage(buttons), [[new("难度", new(420, 300, 80, 32))]]);
+        Assert.NotNull(intro.StartChallenge());
     }
 
     [Fact]
@@ -310,6 +321,23 @@ public sealed class ChallengeCalendarTests
             lines.Add([new(labelNames[index], new(x, 370, 36, 20))]);
         }
         return new GameScreen(new PixelImage(bitmap), lines.ToArray());
+    }
+
+    [Fact]
+    public void FindModeCardLocatesThePendingChallengeLabel()
+    {
+        GameScreen screen = DrawCards(new DateOnly(2026, 12, 7), new DateOnly(2026, 12, 7));
+        Assert.Equal(new Rectangle(540, 800, 120, 30), ChallengeCalendar.FindModeCard(screen, GameMode.MatchAttack));
+        Assert.Equal(new Rectangle(430, 500, 90, 30), ChallengeCalendar.FindModeCard(screen, GameMode.LightningTiles));
+        Assert.Null(ChallengeCalendar.FindModeCard(screen, GameMode.Classic));
+
+        using var partial = new Bitmap(1400, 1000);
+        var shortLabel = new GameScreen(new PixelImage(partial),
+        [
+            [new("每日挑战", new(48, 28, 150, 36))],
+            [new("匹", new(640, 710, 36, 28))]
+        ]);
+        Assert.NotNull(ChallengeCalendar.FindModeCard(shortLabel, GameMode.MatchAttack));
     }
 
     private static GameScreen DrawCards(DateOnly selected, DateOnly today)

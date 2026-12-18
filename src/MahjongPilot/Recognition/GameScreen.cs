@@ -67,9 +67,9 @@ internal sealed class GameScreen(PixelImage image, TextWord[][] lines, GameTextR
 
     public Rectangle? StartChallenge()
     {
+        if (HasLeavePrompt()) return null;
         Rectangle area = Area(0.12, 0.25, 0.88, 0.80);
         if (Locate("开始游戏", area) is { } exact) return exact;
-        if (Locate("取消", area) is null && !Contains("取消", area)) return FallbackStartChallenge();
         Rectangle leftButton = Area(0.18, 0.45, 0.56, 0.72);
         if (Locate("开始", leftButton) is { } startWord) return startWord;
         foreach (TextWord[] line in TextLines)
@@ -80,18 +80,42 @@ internal sealed class GameScreen(PixelImage image, TextWord[][] lines, GameTextR
             if (joined.StartsWith("开始", StringComparison.Ordinal))
                 return words.Select(word => word.Bounds).Aggregate(Rectangle.Union);
         }
+        if (Contains("难度", area) || Contains("奖励", area))
+            return StartButton(Image) ?? FallbackStartChallenge() ?? leftButton;
         return FallbackStartChallenge();
+    }
+
+    // The intro card uses an orange 开始游戏 button beside a teal 取消 button. Full-screen OCR
+    // often drops that modal, so the button row itself is enough to find it.
+    internal static Rectangle? StartButton(PixelImage image)
+    {
+        int w = image.Width, h = image.Height;
+        for (int ratio = 48; ratio <= 74; ratio += 3)
+        {
+            int y = h * ratio / 100;
+            if ((uint)y >= (uint)h) continue;
+            Rgb start = image[w * 37 / 100, y];
+            Rgb cancel = image[w * 63 / 100, y];
+            bool warm = start.Red > 175 && start.Green > 100 && start.Blue < 90 && start.Red - start.Blue > 100;
+            bool teal = cancel.Green > 90 && cancel.Blue > 80 && cancel.Red < 90 && cancel.Green - cancel.Red > 25;
+            if (!warm || !teal) continue;
+            int top = h * Math.Max(0, ratio - 4) / 100;
+            int bottom = Math.Min(h - 1, h * (ratio + 5) / 100);
+            return Rectangle.FromLTRB(w * 26 / 100, top, w * 49 / 100, bottom);
+        }
+        return null;
     }
 
     private Rectangle? FallbackStartChallenge()
     {
-        if (Reader is not { } reader) return null;
-        Rgb fill = Image[Image.Width * 37 / 100, Image.Height * 63 / 100];
-        Rgb cancel = Image[Image.Width * 63 / 100, Image.Height * 63 / 100];
-        if (fill.Red <= 165 || fill.Red - fill.Blue <= 90 || cancel.Green - cancel.Red <= 20) return null;
-        Rectangle leftButton = Area(0.26, 0.56, 0.49, 0.70);
+        if (StartButton(Image) is not { } leftButton || Reader is not { } reader) return null;
         string scaled = Clean(reader.ReadScaledText(Image, leftButton, Token, scale: 2));
-        return scaled.Contains("开始", StringComparison.Ordinal) ? leftButton : null;
+        if (scaled.Contains("开始", StringComparison.Ordinal) || scaled.Contains("难度", StringComparison.Ordinal))
+            return leftButton;
+        Rectangle card = Area(0.2, 0.2, 0.8, 0.58);
+        string cardText = Clean(reader.ReadScaledText(Image, card, Token, scale: 2));
+        return cardText.Contains("难度", StringComparison.Ordinal) || cardText.Contains("奖励", StringComparison.Ordinal)
+            || cardText.Contains("开始", StringComparison.Ordinal) ? leftButton : null;
     }
 
     public Rectangle? ContinueGame() => Locate("继续游戏", Area(0.12, 0.28, 0.7, 0.78));

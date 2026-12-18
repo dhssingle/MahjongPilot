@@ -32,6 +32,42 @@ internal static class ChallengeCalendar
     ];
     internal static readonly string[] Difficulties = ["简单", "中等", "困难", "专家", "大师"];
 
+    private static readonly (double Rx, double Ry, string Key1, string Key2)[] CardAnchors =
+    [
+        (0.137, 0.461, "经典", "经"),
+        (0.357, 0.461, "闪电", "闪"),
+        (0.577, 0.461, "分数", "攻"),
+        (0.250, 0.728, "金色", "金"),
+        (0.469, 0.728, "匹配", "匹")
+    ];
+
+    internal static Rectangle? FindModeCard(GameScreen screen, GameMode mode)
+    {
+        Rectangle area = screen.Area(0.0, 0.15, 0.99, 0.97);
+        for (int i = 0; i < Cards.Length; i++)
+        {
+            if (Cards[i].Mode != mode) continue;
+            if (screen.Locate(Cards[i].Label, area) is { } exact) return exact;
+            var anchor = CardAnchors[i];
+            int cx = (int)Math.Round(screen.Image.Width * anchor.Rx);
+            int cy = (int)Math.Round(screen.Image.Height * anchor.Ry);
+            int halfW = Math.Max(90, screen.Image.Width * 12 / 100);
+            int halfH = Math.Max(40, screen.Image.Height * 6 / 100);
+            Rectangle probe = Rectangle.FromLTRB(
+                Math.Max(0, cx - halfW), Math.Max(0, cy - halfH),
+                Math.Min(screen.Image.Width, cx + halfW), Math.Min(screen.Image.Height, cy + halfH));
+            bool named = screen.Contains(anchor.Key1, probe) || screen.Contains(anchor.Key2, probe);
+            if (!named && screen.Reader is { } reader)
+            {
+                string txt = GameScreen.Clean(reader.ReadBrightText(screen.Image, probe, screen.Token));
+                named = txt.Contains(anchor.Key1, StringComparison.Ordinal) || txt.Contains(anchor.Key2, StringComparison.Ordinal);
+            }
+            if (!named) return null;
+            return new Rectangle(Math.Max(0, cx - halfW / 2), Math.Max(0, cy - halfH / 2), halfW, halfH);
+        }
+        return null;
+    }
+
     public static Rectangle? CalendarTab(GameScreen screen) => screen.HasDailyHeader() && screen.BlockingPrompt is null
         ? screen.Locate("日历", screen.Area(0.04, 0.12, 0.72, 0.32)) : null;
 
@@ -203,14 +239,7 @@ internal static class ChallengeCalendar
         var found = Cards.Select(card => (card.Mode, Box: screen.Locate(card.Label, area))).ToArray();
         if (found.Any(card => card.Box is null) && screen.Reader is { } labelReader)
         {
-            (double Rx, double Ry, string Key1, string Key2)[] cardAnchors =
-            [
-                (0.137, 0.461, "经典", "经"),
-                (0.357, 0.461, "闪电", "闪"),
-                (0.577, 0.461, "分数", "攻"),
-                (0.250, 0.728, "金色", "金"),
-                (0.469, 0.728, "匹配", "匹")
-            ];
+            var cardAnchors = CardAnchors;
             int probeHalfW = Math.Max(75, screen.Image.Width * 7 / 100);
             int probeHalfH = Math.Max(22, screen.Image.Height * 24 / 1000);
             int labelH = Math.Max(26, screen.Image.Height * 26 / 1000);
