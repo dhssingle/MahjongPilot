@@ -93,6 +93,28 @@ public sealed class GameTests
     }
 
     [Fact]
+    public void SeasonTileUnderTheGreenUndoFrameIsNotABoardTile()
+    {
+        using var bmp = new Bitmap(1000, 700);
+        using (var g = Graphics.FromImage(bmp))
+        {
+            g.Clear(Color.FromArgb(24, 42, 78));
+            using var frame = new SolidBrush(Color.FromArgb(78, 138, 48));
+            g.FillRectangle(frame, 780, 500, 200, 18);
+            using var tile = new SolidBrush(Color.FromArgb(232, 150, 48));
+            g.FillRectangle(tile, 820, 520, 62, 84);
+            g.FillRectangle(Brushes.WhiteSmoke, 200, 520, 62, 84);
+            g.FillRectangle(frame, 820, 200, 62, 84);
+        }
+
+        var image = new PixelImage(bmp);
+        var board = new Rectangle(0, 80, 1000, 600);
+        Assert.True(BoardReader.SitsOnUndoTray(image, new Rectangle(820, 520, 62, 84), board));
+        Assert.False(BoardReader.SitsOnUndoTray(image, new Rectangle(200, 520, 62, 84), board));
+        Assert.False(BoardReader.SitsOnUndoTray(image, new Rectangle(820, 200, 62, 84), board));
+    }
+
+    [Fact]
     public void ReadsASolidCountdownWithoutTreatingTheColoredBadgeAsInk()
     {
         using var image = new Bitmap(82, 45);

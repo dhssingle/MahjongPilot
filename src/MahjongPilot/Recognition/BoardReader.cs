@@ -37,7 +37,7 @@ internal sealed class BoardReader
         var area = Rectangle.Inflate(boardArea, -margin, -4 * offset);
 
         var palette = FacePalette.Find(image, area, theme, minWidth, maxWidth, token, recovery);
-        palette.RemoveAll(face => InControlArea(face.Bounds, boardArea));
+        palette.RemoveAll(face => InControlArea(face.Bounds, boardArea) || SitsOnUndoTray(image, face.Bounds, boardArea));
         candidates.AddRange(palette);
 
         bool hasPaletteScale = palette.Count >= 2;
@@ -91,7 +91,7 @@ internal sealed class BoardReader
         {
             Rectangle bounds = candidate.Bounds;
             if (Math.Abs(bounds.Width - width) > widthTolerance) continue;
-            if (InControlArea(bounds, boardArea)) continue;
+            if (InControlArea(bounds, boardArea) || SitsOnUndoTray(image, bounds, boardArea)) continue;
             if (faces.Any(f => Overlap(f.Bounds, bounds) > .42)) continue;
             if (hasPaletteScale && candidate.Shape < 172 && candidate.Kind != FaceKind.Regular
                 && (bounds.Width > width + 4 || bounds.Height > nominalHeight + 5))
@@ -553,6 +553,37 @@ internal sealed class BoardReader
         bool nearBottom = face.Bottom > board.Bottom - board.Width * .124;
         return centerX < board.Width * .083 && face.Y > board.Top + board.Height * .29
             || nearBottom && (centerX < board.Width * .16 || centerX > board.Width * .845);
+    }
+
+    // The undo well is a green frame on the right. Tiles sitting in it, including
+    // 春 and 夏, match any season still on the board and would be clicked first.
+    internal static bool SitsOnUndoTray(PixelImage image, Rectangle face, Rectangle board)
+    {
+        int centerX = face.X + face.Width / 2 - board.X;
+        if (centerX < board.Width * .80) return false;
+        // The ornament is a thin green lip. A flower tile is green all the way down,
+        // so a green middle keeps it on the board.
+        int cap = GreenSamples(image, face, face.Y - 18, face.Y + 10);
+        int above = GreenSamples(image, face, face.Y - 40, face.Y - 24);
+        int middle = GreenSamples(image, face, face.Y + face.Height / 2 - 2, face.Y + face.Height / 2 + 2);
+        return cap >= 2 && above == 0 && middle == 0;
+    }
+
+    private static int GreenSamples(PixelImage image, Rectangle face, int y0, int y1)
+    {
+        int count = 0;
+        int[] xs = [face.X + face.Width / 5, face.X + face.Width / 2, face.Right - face.Width / 5];
+        for (int y = y0; y <= y1; y += 3)
+        {
+            if ((uint)y >= (uint)image.Height) continue;
+            foreach (int x in xs)
+            {
+                if ((uint)x >= (uint)image.Width) continue;
+                Rgb p = image[x, y];
+                if (p.Green > p.Red + 24 && p.Green > p.Blue + 18 && p.Green > 70) count++;
+            }
+        }
+        return count;
     }
 
     internal static bool IsLightningAvailable(Face face, IReadOnlyList<Face> faces, PixelImage? image = null)
