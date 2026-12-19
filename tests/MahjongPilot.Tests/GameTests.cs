@@ -1314,6 +1314,26 @@ public sealed class GameTests
         Assert.Equal(homeBox, screen.ResultDismiss());
     }
 
+    [Theory]
+    [InlineData("已获得铜奖徽章！")]
+    [InlineData("已获得银奖徽章！")]
+    [InlineData("已获得金奖徽章！")]
+    [InlineData("已获得钻石徽章！")]
+    [InlineData("已获得完美徽章！")]
+    public void ResultDismissClosesAMonthlyBadge(string title)
+    {
+        using var bitmap = new Bitmap(1500, 1166);
+        var close = new Rectangle(980, 900, 120, 48);
+        var screen = new GameScreen(new PixelImage(bitmap),
+        [
+            [new TextWord(title, new Rectangle(420, 280, 460, 48))],
+            [new TextWord("真棒！你已经赢取了徽章！", new Rectangle(400, 700, 520, 40))],
+            [new TextWord("关闭", close)],
+            [new TextWord("想要关闭广告？", new Rectangle(1180, 740, 260, 36))]
+        ]);
+        Assert.Equal(close, screen.ResultDismiss());
+    }
+
     [Fact]
     public void ApplyMatchGoalOverridesTruncatedRatioTarget()
     {

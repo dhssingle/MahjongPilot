@@ -50,6 +50,7 @@ internal sealed class GameScreen(PixelImage image, TextWord[][] lines, GameTextR
             || Locate("你赢了", area) is not null
             || Locate("获得徽章", area) is not null
             || Locate("月度徽章", area) is not null
+            || AwardedBadge(area)
             || Contains("挑战成功", area)
             || Contains("挑战完成", area)
             || Contains("挑战未完成", area)
@@ -63,6 +64,23 @@ internal sealed class GameScreen(PixelImage image, TextWord[][] lines, GameTextR
         if (Contains("任意位置跳过", area) || Contains("跳过", area))
             return Area(0.28, 0.70, 0.48, 0.78);
         return null;
+    }
+
+    // 「已获得银奖徽章」puts the tier between 获得 and 徽章, so an exact 获得徽章 span misses it.
+    // 铜奖、金奖、钻石 and 完美 use the same sentence.
+    private bool AwardedBadge(Rectangle area)
+    {
+        foreach (TextWord[] line in TextLines)
+        {
+            string text = string.Concat(line.Where(word => area.Contains(Center(word.Bounds))).Select(word => Clean(word.Text)));
+            if (!text.Contains("徽章", StringComparison.Ordinal)) continue;
+            if (text.Contains("获得", StringComparison.Ordinal) || text.Contains("赢取", StringComparison.Ordinal)
+                || text.Contains("铜奖", StringComparison.Ordinal) || text.Contains("银奖", StringComparison.Ordinal)
+                || text.Contains("金奖", StringComparison.Ordinal) || text.Contains("钻石", StringComparison.Ordinal)
+                || text.Contains("完美", StringComparison.Ordinal))
+                return true;
+        }
+        return false;
     }
 
     public Rectangle? StartChallenge()
