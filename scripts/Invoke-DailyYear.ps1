@@ -59,7 +59,7 @@ foreach ($month in $FirstMonth..$LastMonth) {
     $pending = Join-Path $root 'year-report.tmp'
     @{
         Year = $Year
-        Expected = (365 + [int][DateTime]::IsLeapYear($Year)) * $modes.Count
+        Expected = [int](($FirstMonth..$LastMonth | ForEach-Object { [DateTime]::DaysInMonth($Year, $_) } | Measure-Object -Sum).Sum) * $modes.Count
         Confirmed = [int](($months.Values | Measure-Object Confirmed -Sum).Sum)
         Months = @($months.Values)
     } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $pending
@@ -71,4 +71,5 @@ foreach ($month in $FirstMonth..$LastMonth) {
 }
 
 Write-Output $yearReport
-if ($months.Count -ne 12 -or @($months.Values | Where-Object Status -ne 'complete').Count -ne 0) { exit 1 }
+$requested = @($FirstMonth..$LastMonth | ForEach-Object { '{0:0000}-{1:00}' -f $Year, $_ })
+if (@($requested | Where-Object { $months[$_].Status -ne 'complete' }).Count -ne 0) { exit 1 }
