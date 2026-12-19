@@ -21,6 +21,7 @@ internal sealed partial class HudReader
 
     public Hud? Read(PixelImage image, GameMode requested, CancellationToken token, Hud? previous = null)
     {
+        GameArchive.Warm();
         int w = image.Width, h = image.Height;
         if (requested is GameMode.Auto or GameMode.Classic)
         {

@@ -51,6 +51,7 @@ try
         var settings = Settings.Parse(switches);
         using var screenshot = new Bitmap(input);
         var image = new PixelImage(screenshot);
+        TileReader.Prefetch(settings.Theme, settings.Style);
         var hud = new HudReader().Read(image, settings.Mode, token)
             ?? throw new InvalidOperationException("Could not recognize a Mahjong HUD in this screenshot.");
         var board = new BoardReader().Read(image, hud.Board, settings.Theme, settings.Style, token, hud.ThemeSampleY, hud.Counters);

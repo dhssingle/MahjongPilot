@@ -156,6 +156,7 @@ internal static class MovePlanner
 
     internal static string DescribeFace(Face face)
     {
+        if (face.Name is { Length: > 0 } name) return name;
         if (face.Kind == FaceKind.Green) return "花";
         if (face.Kind == FaceKind.Amber) return "季";
         if (face.Kind == FaceKind.Gold) return "金";

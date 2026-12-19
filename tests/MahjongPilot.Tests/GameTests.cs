@@ -644,6 +644,26 @@ public sealed class GameTests
     }
 
     [Fact]
+    public void DescribeFaceNamesTheSuitForTheMoveLog()
+    {
+        float[] dots = new float[22 * 28 * 3];
+        for (int y = 6; y <= 21; y++)
+        for (int x = 5; x <= 16; x++)
+        {
+            int idx = (y * 22 + x) * 3;
+            bool red = (x + y) % 2 == 0;
+            dots[idx] = red ? -10 : -80;
+            dots[idx + 1] = -80;
+            dots[idx + 2] = red ? -80 : -10;
+        }
+        var face = new Face(new Rectangle(10, 10, 40, 54), FaceKind.Regular, true, dots, 200);
+        Assert.Equal("筒", MovePlanner.DescribeFace(face));
+        Assert.Equal("花", MovePlanner.DescribeFace(face with { Kind = FaceKind.Green }));
+        Assert.Equal("4筒", MovePlanner.DescribeFace(face with { Rank = 4 }));
+        Assert.Equal("四筒", MovePlanner.DescribeFace(face with { Name = "四筒" }));
+    }
+
+    [Fact]
     public void LightningOnTopOfLowerOverlappingTileRemainsAvailable()
     {
         var upperRect = new Rectangle(622, 426, 64, 88);

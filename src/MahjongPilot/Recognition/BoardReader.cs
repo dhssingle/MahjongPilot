@@ -14,6 +14,8 @@ internal sealed record Face(Rectangle Bounds, FaceKind Kind, bool Available, flo
     public int? Rank { get; init; }
     public int? RankHue { get; init; }
     public LightningCounter? Lightning { get; init; }
+    public string? Name { get; init; }
+    public float NameScore { get; init; }
     public Point Center => new(Bounds.X + Bounds.Width / 2, Bounds.Y + Bounds.Height / 2);
 }
 internal sealed record BoardView(Theme Theme, Face[] Faces, int TileWidth);
@@ -29,6 +31,7 @@ internal sealed class BoardReader
             throw new InvalidOperationException("The playable area is too small or outside the screenshot.");
 
         theme = theme == Theme.Auto ? GuessTheme(image, hudCenter < 0 ? boardArea.Top * 2 / 3 : hudCenter) : theme;
+        TileReader.Prefetch(theme, style);
         var candidates = new List<Candidate>();
         int minWidth = Math.Max(14, image.Width / 52);
         int maxWidth = Math.Min(image.Width / 4, boardArea.Height / 3);
@@ -137,6 +140,7 @@ internal sealed class BoardReader
             if (face.Lightning is null) continue;
             faces[i] = face with { Available = IsLightningAvailable(face, faces, image) };
         }
+        TileReader.Assign(image, faces, theme, style);
         return new BoardView(theme, faces.OrderBy(f => f.Bounds.Y).ThenBy(f => f.Bounds.X).ToArray(), width);
     }
 
