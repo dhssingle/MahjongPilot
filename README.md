@@ -83,8 +83,9 @@ dotnet build -c Release
 | `--theme` | `play`、`daily`、`recognize` | `auto`（默认）、`tranquility`（宁静）、`underwater`（水下）、`autumn-glade`（秋）、`cosmos`（宇宙） |
 | `--style` | `play`、`daily`、`recognize` | `auto`（默认）、`standard`、`large`（识别左上角数字并单独核对花色） |
 | `--mode` | `play`、`recognize` | `auto`（默认）、`classic`、`daily-classic`、`golden-tiles`、`lightning-tiles`、`match-attack`、`score-attack` |
-| `--max-moves N` | `play`、`daily` | 单局最多执行的已验证消牌步数（1–500，默认 300） |
-| `--backtracks N` | `play`、`daily` | 单局允许尝试的自动撤销次数（0–100，默认 24） |
+| `--max-moves N` | `play`、`daily` | 单局最多执行的已验证消牌步数（1–1000，默认 450） |
+| `--backtracks N` | `play`、`daily` | 单局允许尝试的自动撤销次数（0–100，默认 48） |
+| `--restarts N` | `play`、`daily` | 牌局卡死时允许按已记录牌面重开同一挑战的次数（0–100，默认 10） |
 | `--hints` | `play`、`daily` | 经典牌局找不到可靠牌对时允许调用游戏内提示 |
 
 ## 实机与自动化验证
