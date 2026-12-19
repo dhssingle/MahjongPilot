@@ -78,6 +78,37 @@ public sealed class ChallengeCalendarTests
     }
 
     [Fact]
+    public void ReadsCardsWhenTheSelectedDayIsPaintedButMissingFromFullScreenOcr()
+    {
+        var today = new DateOnly(2026, 2, 28);
+        var selected = new DateOnly(2026, 2, 1);
+        using var bitmap = new Bitmap(1400, 1000);
+        using (var graphics = Graphics.FromImage(bitmap))
+        {
+            graphics.Clear(Color.FromArgb(8, 70, 78));
+            graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+            using var font = new Font("Microsoft YaHei", 18, FontStyle.Bold);
+            graphics.DrawString("二月 1", font, Brushes.White, 90, 148);
+        }
+        TextWord[][] words =
+        [
+            [new("每日挑战", new(48, 28, 150, 36))],
+            [new("日历", new(700, 160, 56, 28))],
+            [new("中等", new(150, 280, 48, 22)), new("经验", new(150, 340, 48, 22)), new("经典", new(160, 500, 70, 30))],
+            [new("简单", new(430, 280, 48, 22)), new("经验", new(430, 340, 48, 22)), new("闪电牌", new(430, 500, 90, 30))],
+            [new("中等", new(700, 280, 48, 22)), new("经验", new(700, 340, 48, 22)), new("分数攻击", new(690, 500, 110, 30))],
+            [new("简单", new(250, 620, 48, 22)), new("经验", new(250, 680, 48, 22)), new("金色牌", new(250, 800, 90, 30))],
+            [new("简单", new(560, 620, 48, 22)), new("经验", new(560, 680, 48, 22)), new("匹配攻击", new(540, 800, 120, 30))]
+        ];
+        var screen = new GameScreen(new PixelImage(bitmap), words, new GameTextReader(), default);
+
+        ChallengeCard[] cards = Assert.IsType<ChallengeCard[]>(ChallengeCalendar.ReadCards(screen, selected, today));
+        Assert.Equal(ChallengeCalendar.Modes, cards.Select(card => card.Mode));
+        Assert.All(cards, card => Assert.Equal(ChallengeAvailability.Pending, card.Availability));
+        Assert.Null(ChallengeCalendar.ReadCards(screen, selected.AddDays(1), today));
+    }
+
+    [Fact]
     public void ResultDismissFindsHomeButtonAndClickAnywhereSkip()
     {
         using var bitmap = new Bitmap(1500, 1165);

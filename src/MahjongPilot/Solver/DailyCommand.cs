@@ -257,6 +257,8 @@ internal static class DailyCommand
             ChallengeCard[] OpenDate(GameNavigator nav, DateOnly date)
             {
                 EnsureSameDate(today);
+                GameScreen visible = nav.Read();
+                if (ChallengeCalendar.ReadCards(visible, date, today) is { } open) return open;
                 ShowCalendar(nav, today);
                 GameScreen details = nav.Click(
                     screen => ReadDays(screen)?.Single(day => day.Date == date) is

@@ -371,8 +371,35 @@ internal static class ChallengeCalendar
             if (ParseDateLabel(scaledText, today) == selected) return true;
             string tabText = GameScreen.Clean(reader.ReadBrightText(screen.Image, tabBox, screen.Token));
             if (ParseDateLabel(tabText, today) == selected) return true;
+            // Full-screen OCR drops the selected day. The white glyphs themselves are enough.
+            if (BrightTabLabel(screen.Image, tabBox) is { } ink)
+            {
+                Rectangle padded = Rectangle.Inflate(ink, 8, 6);
+                padded.Intersect(new Rectangle(0, 0, screen.Image.Width, screen.Image.Height));
+                string tight = GameScreen.Clean(reader.ReadScaledText(screen.Image, padded, screen.Token, scale: 3));
+                if (ParseDateLabel(tight, today) == selected) return true;
+            }
         }
         return false;
+    }
+
+    private static Rectangle? BrightTabLabel(PixelImage image, Rectangle box)
+    {
+        int left = box.Right, top = box.Bottom, right = box.Left, bottom = box.Top, count = 0;
+        for (int y = box.Top; y < box.Bottom; y++)
+        for (int x = box.Left; x < box.Right; x++)
+        {
+            Rgb pixel = image[x, y];
+            if (Math.Min(pixel.Red, Math.Min(pixel.Green, pixel.Blue)) < 190) continue;
+            count++;
+            if (x < left) left = x;
+            if (y < top) top = y;
+            if (x + 1 > right) right = x + 1;
+            if (y + 1 > bottom) bottom = y + 1;
+        }
+        int width = right - left, height = bottom - top;
+        if (count < 40 || width < 12 || width > box.Width / 2 || height < 8 || height > 48) return null;
+        return Rectangle.FromLTRB(left, top, right, bottom);
     }
 
     private static DateOnly? ParseDateLabel(string label, DateOnly today)
@@ -382,7 +409,7 @@ internal static class ChallengeCalendar
         for (int month = MonthNames.Length - 1; month >= 0; month--)
         {
             if (!label.StartsWith(MonthNames[month], StringComparison.Ordinal)) continue;
-            string dayText = label[MonthNames[month].Length..];
+            string dayText = label[MonthNames[month].Length..].Trim().TrimEnd('日');
             if (int.TryParse(dayText, NumberStyles.None, CultureInfo.InvariantCulture, out int day)
                 && day is >= 1 and <= 31)
                 return new DateOnly(today.Year, month + 1, day);
