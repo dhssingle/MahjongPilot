@@ -12,6 +12,9 @@ internal sealed record WindowPosition(nint Handle, Rectangle Client, uint Dpi);
 internal sealed class GameWindowFocusException()
     : InvalidOperationException("The game window lost focus or was minimized.");
 
+internal sealed class HudNotFoundException()
+    : InvalidOperationException("Could not confirm the game HUD. Open a board and close menus or dialogs.");
+
 internal sealed class WindowsDesktop
 {
     private const string GamePackage = "Microsoft.MicrosoftMahjong_8wekyb3d8bbwe";

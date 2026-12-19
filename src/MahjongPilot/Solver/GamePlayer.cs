@@ -38,7 +38,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
             if (hud is null) WaitMs(180);
         }
         if (hud is null)
-            throw new InvalidOperationException("Could not confirm the game HUD. Open a board and close menus or dialogs.");
+            throw new HudNotFoundException();
         var state = ReadBoard(image, hud);
         if (settings.DryRun)
         {
@@ -76,7 +76,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
             }
             if (applied >= settings.MaxMoves)
             {
-                Console.WriteLine($"Stopped after {applied} verified moves.");
+                Console.Error.WriteLine($"Stopped after {applied} verified moves.");
                 return 0;
             }
 
@@ -116,7 +116,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                     branch.Refresh(state.Moves);
                     move = branch.Next();
                     if (move is not null)
-                        Console.WriteLine("Found another candidate after rescanning the board.");
+                        Console.Error.WriteLine("Found another candidate after rescanning the board.");
                 }
             }
             bool hinted = false;
@@ -134,14 +134,14 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                 {
                     if (IsCascadeOrWin(state.Image, state.Hud.Mode))
                     {
-                        Console.WriteLine($"Game completed after {applied} verified moves.");
+                        Console.Error.WriteLine($"Game completed after {applied} verified moves.");
                         return 0;
                     }
                     using var liveCheck = desktop.Capture(window);
                     var liveCheckImage = new PixelImage(liveCheck);
                     if (IsCascadeOrWin(liveCheckImage, state.Hud.Mode))
                     {
-                        Console.WriteLine($"Game completed after {applied} verified moves.");
+                        Console.Error.WriteLine($"Game completed after {applied} verified moves.");
                         return 0;
                     }
                     if (state.Hud.Mode is GameMode.DailyClassic or GameMode.Classic
@@ -153,7 +153,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                         if (BoardGridDiff(liveCheckImage, check2Image, state.Hud.Board) >= 14
                             && WaitForWin(state.Hud.Mode, check2Image, 45))
                         {
-                            Console.WriteLine($"Game completed after {applied} verified moves.");
+                            Console.Error.WriteLine($"Game completed after {applied} verified moves.");
                             return 0;
                         }
                     }
@@ -173,21 +173,21 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
             {
                 if (applied > 0 && hudReader.IsWin(before, state.Hud.Mode, token))
                 {
-                    Console.WriteLine($"Game completed after {applied} verified moves.");
+                    Console.Error.WriteLine($"Game completed after {applied} verified moves.");
                     return 0;
                 }
                 // The explosion card hides the countdown. A missing HUD used to abandon the
                 // challenge while 继续游戏 was still on screen.
                 if (hudReader.ReadNoMovesDialog(before, token).Present)
                 {
-                    Console.WriteLine("No more matches on the board. Restarting the challenge.");
+                    Console.Error.WriteLine("No more matches on the board. Restarting the challenge.");
                     return RestartInsteadOfUndo(state, "No further reliable matching pair was found.");
                 }
                 return Stop("The HUD could not be verified before the planned move.");
             }
             if (HudReader.LooksLikeNoMovesPanel(before) && hudReader.ReadNoMovesDialog(before, token).Present)
             {
-                Console.WriteLine("No more matches on the board. Restarting the challenge.");
+                Console.Error.WriteLine("No more matches on the board. Restarting the challenge.");
                 return RestartInsteadOfUndo(state, "No further reliable matching pair was found.");
             }
             if (!SameProgress(live, state.Hud)
@@ -196,7 +196,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                 if (applied > 10 && state.Hud.Mode is GameMode.DailyClassic or GameMode.Classic
                     && IsCascadeOrWin(before, state.Hud.Mode))
                 {
-                    Console.WriteLine($"Game completed after {applied} verified moves.");
+                    Console.Error.WriteLine($"Game completed after {applied} verified moves.");
                     return 0;
                 }
                 if (++rereads > 5 || applied == 0 && UndoTray.Changed(state.Image, before, live.Board))
@@ -241,7 +241,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                     || (next is null || live.Mode == GameMode.ScoreAttack && next.Progress >= next.Target)
                         && hudReader.IsWin(after, live.Mode, token)))
                 {
-                    Console.WriteLine($"Game completed after {++applied} verified moves.");
+                    Console.Error.WriteLine($"Game completed after {++applied} verified moves.");
                     return 0;
                 }
                 if (changed && !checkedLightningWin && live.Mode == GameMode.LightningTiles
@@ -250,7 +250,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                     checkedLightningWin = true;
                     if (WaitForWin(live.Mode, after))
                     {
-                        Console.WriteLine($"Game completed after {++applied} verified moves.");
+                        Console.Error.WriteLine($"Game completed after {++applied} verified moves.");
                         return 0;
                     }
                 }
@@ -275,7 +275,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                 bool bothVanished = FaceChange(before, retryImage, move.First) > 18 && FaceChange(before, retryImage, move.Second) > 18;
                 if (currentHud is null && bothVanished && WaitForWin(live.Mode, retryImage))
                 {
-                    Console.WriteLine($"Game completed after {++applied} verified moves.");
+                    Console.Error.WriteLine($"Game completed after {++applied} verified moves.");
                     return 0;
                 }
                 bool retryTrayChanged = UndoTray.Changed(before, retryImage, live.Board);
@@ -292,7 +292,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                 bool progress = currentHud is not null && Accepted(live, currentHud);
                 if (HudReader.LooksLikeNoMovesPanel(retryImage) && hudReader.ReadNoMovesDialog(retryImage, token).Present)
                 {
-                    Console.WriteLine("No more matches on the board. Restarting the challenge.");
+                    Console.Error.WriteLine("No more matches on the board. Restarting the challenge.");
                     return RestartInsteadOfUndo(state, "No further reliable matching pair was found.");
                 }
                 // A selection highlight changes tile pixels without removing them. No tray change
@@ -310,7 +310,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                     {
                         if (HudReader.LooksLikeNoMovesPanel(retryImage) && hudReader.ReadNoMovesDialog(retryImage, token).Present)
                         {
-                            Console.WriteLine("No more matches on the board. Restarting the challenge.");
+                            Console.Error.WriteLine("No more matches on the board. Restarting the challenge.");
                             return RestartInsteadOfUndo(state, "No further reliable matching pair was found.");
                         }
                         return Stop($"The game did not confirm the pair ({move.A.X},{move.A.Y}) + ({move.B.X},{move.B.Y}).");
@@ -343,12 +343,12 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                     consecutiveSkips = 0;
                     branch.Rescanned = true;
                     branch.Refresh([]);
-                    Console.WriteLine("Exhausted branch after repeated unconfirmed pair attempts.");
+                    Console.Error.WriteLine("Exhausted branch after repeated unconfirmed pair attempts.");
                     continue;
                 }
                 state = ReadBoard(resetImage, resetHud);
                 branch.Refresh(state.Moves);
-                Console.WriteLine($"Skipped unchanged pair ({move.A.X},{move.A.Y}) + ({move.B.X},{move.B.Y}).");
+                Console.Error.WriteLine($"Skipped unchanged pair ({move.A.X},{move.A.Y}) + ({move.B.X},{move.B.Y}).");
             }
             }
             catch (GameWindowFocusException) when (settings.Activate)
@@ -388,7 +388,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
             lastScoreSuit = suit;
         }
         EvictRejectedNear(move.A, move.B, state.Board.TileWidth);
-        Console.WriteLine($"Move {applied}: ({move.A.X},{move.A.Y}) + ({move.B.X},{move.B.Y})");
+        Console.Error.WriteLine($"Move {applied}: ({move.A.X},{move.A.Y}) + ({move.B.X},{move.B.Y})");
         bool fastTimed = Timed(live.Mode);
         var settledImage = alreadySettled ? after : WaitForSettledBoard(after, live.Board, fastTimed);
         bool lastDailyPair = next.Mode == GameMode.DailyClassic && state.Board.Faces.Length == 2;
@@ -409,7 +409,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
             || settledHud is null && hudReader.IsWin(settledImage, next.Mode, token)
             || (lastDailyPair || scoreGoal || lightningGoal) && WaitForWin(next.Mode, settledImage))
         {
-            Console.WriteLine($"Game completed after {applied} verified moves.");
+            Console.Error.WriteLine($"Game completed after {applied} verified moves.");
             return true;
         }
         state = ReadBoard(settledImage, settledHud ?? next);
@@ -419,7 +419,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
             using var zoomed = WaitForFrame();
             var zoomedImage = new PixelImage(zoomed);
             state = ReadBoard(zoomedImage, hudReader.Read(zoomedImage, next.Mode, token, state.Hud) ?? state.Hud);
-            Console.WriteLine($"Board scale {state.Board.TileWidth}px.");
+            Console.Error.WriteLine($"Board scale {state.Board.TileWidth}px.");
         }
         bool deadEnd = state.Moves.Length == 0 || state.Board.TileWidth < branch.TileWidth * .58;
         if (deadEnd && hudReader.ReadNoMovesDialog(state.Image, token).Present)
@@ -464,7 +464,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
             var spots = HintReader.Find(before, new PixelImage(active), board, state.Board.TileWidth);
             if (spots.Length != 2) continue;
             Face a = FromHint(spots[0]), b = FromHint(spots[1]);
-            Console.WriteLine("Verified two highlighted tiles from the in-game hint.");
+            Console.Error.WriteLine("Verified two highlighted tiles from the in-game hint.");
             return new Move(a, b, 0, false, 0);
         }
         ClearSelection(state);
@@ -501,7 +501,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
         {
             lightningPreview = state.Board.Faces.Where(face => face.Lightning is not null).ToArray();
             if (lightningPreview.Length > 0)
-                Console.WriteLine($"Located {lightningPreview.Length} lightning tiles from preview.");
+                Console.Error.WriteLine($"Located {lightningPreview.Length} lightning tiles from preview.");
             desktop.Click(window, lamp);
             for (int attempt = 0; attempt < 8; attempt++)
             {
@@ -833,7 +833,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
         {
             Point resume = dialog.ContinueButton
                 ?? new Point(collapsed.Width * 38 / 100, collapsed.Height * 62 / 100);
-            Console.WriteLine("No more matches on the board. Continuing, then undoing.");
+            Console.Error.WriteLine("No more matches on the board. Continuing, then undoing.");
             desktop.Click(window, resume);
             using var resumed = WaitForFrame();
             collapsed = WaitForSettledBoard(new PixelImage(resumed), board);
@@ -905,7 +905,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                 {
                     clickAt = hit.Point;
                     batch = hit.Pairs;
-                    Console.WriteLine($"Undo {batch} pairs at once, back through the earlier pair.");
+                    Console.Error.WriteLine($"Undo {batch} pairs at once, back through the earlier pair.");
                 }
             }
             if (sought && batch == 1)
@@ -1174,7 +1174,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
         history.Clear();
         history.Push(new Branch(live.Hud, live.Moves, live.Board.TileWidth));
         state = live;
-        Console.WriteLine($"Undo was not verified. Continuing with {live.Moves.Length} pairs still on the board.");
+        Console.Error.WriteLine($"Undo was not verified. Continuing with {live.Moves.Length} pairs still on the board.");
         return true;
     }
 
@@ -1246,7 +1246,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
             {
                 Point resume = dialog.ContinueButton
                     ?? new Point(image.Width * 38 / 100, image.Height * 62 / 100);
-                Console.WriteLine("No more matches on the board. Continuing, then restarting from the recorded tiles.");
+                Console.Error.WriteLine("No more matches on the board. Continuing, then restarting from the recorded tiles.");
                 desktop.Click(window, resume);
                 using var resumed = WaitForFrame();
                 image = WaitForSettledBoard(new PixelImage(resumed), state.Hud.Board);
@@ -1267,7 +1267,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
     private int RestartInsteadOfUndo(State state, string reason)
     {
         RememberVisibleDeadEnd(state);
-        Console.WriteLine($"Recorded {deadEndMemory.LastPairedTileCount} paired + {deadEndMemory.LastRelatedTileCount} related tiles before restarting.");
+        Console.Error.WriteLine($"Recorded {deadEndMemory.LastPairedTileCount} paired + {deadEndMemory.LastRelatedTileCount} related tiles before restarting.");
         return GiveUp(reason);
     }
 

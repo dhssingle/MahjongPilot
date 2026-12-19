@@ -43,7 +43,7 @@ internal sealed class GameNavigator(
                     var (position, screen) = Observe();
                     if (screen.StartChallenge() is { } intro)
                     {
-                        Console.WriteLine("Starting the challenge.");
+                        Console.Error.WriteLine("Starting the challenge.");
                         desktop.Click(position, GameScreen.Center(intro));
                         WaitMs(700);
                         continue;
@@ -52,7 +52,7 @@ internal sealed class GameNavigator(
                         && !screen.HasLeavePrompt()
                         && GameScreen.StartButton(screen.Image) is { } introButton)
                     {
-                        Console.WriteLine("Starting the challenge.");
+                        Console.Error.WriteLine("Starting the challenge.");
                         desktop.Click(position, GameScreen.Center(introButton));
                         WaitMs(700);
                         continue;
@@ -69,12 +69,12 @@ internal sealed class GameNavigator(
                     moves += activePlayer.AppliedMoves;
                     if (exitCode == 0) return (0, moves, null);
                 }
-                catch (InvalidOperationException ex) when (ex.Message.Contains("game HUD", StringComparison.Ordinal))
+                catch (HudNotFoundException ex)
                 {
                     activePlayer = null;
                     if (++introRetries >= 3)
                         return (2, moves, ex.Message);
-                    Console.WriteLine("The challenge intro is still open. Starting the game.");
+                    Console.Error.WriteLine("The challenge intro is still open. Starting the game.");
                     WaitForDealtTiles(mode, settings);
                     WaitForBoardSettled(mode, settings);
                     continue;
@@ -99,7 +99,7 @@ internal sealed class GameNavigator(
                     && GamePlayer.ShouldRestartAfterUndos(restarts, settings.Restarts))
                 {
                     restarts++;
-                    Console.WriteLine($"The board is stuck. Restarting attempt {restarts} of {settings.Restarts} from the recorded tile patterns.");
+                    Console.Error.WriteLine($"The board is stuck. Restarting attempt {restarts} of {settings.Restarts} from the recorded tile patterns.");
                     try
                     {
                         RestartSameChallenge(mode, settings);
@@ -145,7 +145,7 @@ internal sealed class GameNavigator(
             catch (InvalidOperationException ex)
             {
                 last = ex;
-                Console.WriteLine(ex.Message);
+                Console.Error.WriteLine(ex.Message);
                 DismissNoMovesDialog();
             }
         }
@@ -162,7 +162,7 @@ internal sealed class GameNavigator(
             var (position, screen) = Observe();
             if (screen.HasLeavePrompt() && screen.ConfirmLeave() is { } confirm)
             {
-                Console.WriteLine("Confirming the leave, then opening the same challenge again.");
+                Console.Error.WriteLine("Confirming the leave, then opening the same challenge again.");
                 desktop.Click(position, GameScreen.Center(confirm));
                 WaitMs(900);
                 continue;
@@ -176,7 +176,7 @@ internal sealed class GameNavigator(
             }
             if (ChallengeCalendar.FindModeCard(screen, mode) is { } card)
             {
-                Console.WriteLine("Reopening the same challenge card.");
+                Console.Error.WriteLine("Reopening the same challenge card.");
                 desktop.Click(position, GameScreen.Center(card));
                 reopened = true;
                 WaitMs(700);
@@ -187,7 +187,7 @@ internal sealed class GameNavigator(
             if (backs < 2 && ShowsBoard(screen, mode) && screen.Back() is { } back)
             {
                 backs++;
-                Console.WriteLine("Leaving the unfinished board to replay the same challenge.");
+                Console.Error.WriteLine("Leaving the unfinished board to replay the same challenge.");
                 desktop.Click(position, GameScreen.Center(back));
                 WaitMs(900);
                 continue;
@@ -272,7 +272,7 @@ internal sealed class GameNavigator(
             if (screen.StartChallenge() is { } intro && starts < 3)
             {
                 starts++;
-                Console.WriteLine("Starting the challenge.");
+                Console.Error.WriteLine("Starting the challenge.");
                 desktop.Click(position, GameScreen.Center(intro));
                 previous = null;
                 sw.Restart();
