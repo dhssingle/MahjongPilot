@@ -690,6 +690,8 @@ internal static class BoardSolver
         if (a.Kind == FaceKind.Gold) return mode == GameMode.GoldenTiles;
         if (a.Kind == FaceKind.Lightning) return a.Lightning is not null && a.Lightning == b.Lightning;
         if (a.Kind is FaceKind.Amber or FaceKind.Green) return true;
+        if (MovePlanner.NamesDisagree(a, b)) return false;
+        if (MovePlanner.NamesAgree(a, b)) return true;
         if (a.Rank.HasValue && b.Rank.HasValue && a.Rank != b.Rank) return false;
         if ((a.Rank.HasValue || b.Rank.HasValue) && a.RankHue is { } hueA && b.RankHue is { } hueB
             && LightningReader.HueDistance(hueA, hueB) > 38) return false;

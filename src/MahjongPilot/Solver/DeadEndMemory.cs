@@ -319,6 +319,8 @@ internal sealed class DeadEndMemory
             return a.Lightning is not null && b.Lightning is not null
                 && (a.Lightning == b.Lightning || LightningReader.HueDistance(a.Lightning.Hue, b.Lightning.Hue) <= 20);
         if (a.Kind is FaceKind.Amber or FaceKind.Green) return true;
+        if (MovePlanner.NamesDisagree(a, b)) return false;
+        if (MovePlanner.NamesAgree(a, b)) return true;
         if (a.Rank.HasValue && b.Rank.HasValue && a.Rank != b.Rank) return false;
         if ((a.Rank.HasValue || b.Rank.HasValue) && a.RankHue is { } hueA && b.RankHue is { } hueB
             && LightningReader.HueDistance(hueA, hueB) > 38) return false;

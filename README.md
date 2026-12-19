@@ -17,7 +17,7 @@ MahjongPilot 是一个 Windows 命令行工具，用于在 Microsoft Mahjong 中
 .\MahjongPilot.exe play --theme tranquility --style standard --dry-run
 ```
 
-普通牌会对照已安装游戏的牌面图集读出具体牌名，例如「四筒」「七萬」「西」。
+普通牌会对照已安装游戏的牌面图集读出具体牌名，例如「四筒」「七萬」「西」。同名的普通牌可以直接配对，不同名的普通牌不会配在一起。花牌和季牌仍按同类互配。
 
 确认识别结果无误后去掉 `--dry-run` 开始自动消牌（默认自动尝试将游戏窗口切到前台；如需手动切窗可加 `--no-activate`）：
 

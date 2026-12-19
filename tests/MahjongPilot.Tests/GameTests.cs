@@ -664,6 +664,23 @@ public sealed class GameTests
     }
 
     [Fact]
+    public void NamedStandardTilesPairByNameEvenWhenPatternsDiffer()
+    {
+        var leftInk = Enumerable.Repeat(-30f, 22 * 28 * 3).ToArray();
+        var rightInk = Enumerable.Repeat(-90f, 22 * 28 * 3).ToArray();
+        var four = MakeFace(20, FaceKind.Regular, true, leftInk) with { Name = "四筒" };
+        var same = MakeFace(120, FaceKind.Regular, true, rightInk) with { Name = "四筒" };
+        var other = MakeFace(220, FaceKind.Regular, true, leftInk) with { Name = "二筒" };
+
+        Move[] sameMoves = MovePlanner.Find(new BoardView(Theme.Tranquility, [four, same], 40), GameMode.DailyClassic, default);
+        Assert.Single(sameMoves);
+        Assert.Equal("四筒", MovePlanner.DescribeFace(sameMoves[0].First));
+        Assert.Equal("四筒", MovePlanner.DescribeFace(sameMoves[0].Second));
+
+        Assert.Empty(MovePlanner.Find(new BoardView(Theme.Tranquility, [four, other], 40), GameMode.DailyClassic, default));
+    }
+
+    [Fact]
     public void LightningOnTopOfLowerOverlappingTileRemainsAvailable()
     {
         var upperRect = new Rectangle(622, 426, 64, 88);

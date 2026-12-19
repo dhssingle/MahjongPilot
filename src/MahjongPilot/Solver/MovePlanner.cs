@@ -154,6 +154,16 @@ internal static class MovePlanner
         return SuitGroup.Unknown;
     }
 
+    internal static bool NamesDisagree(Face a, Face b)
+        => a.Kind == FaceKind.Regular && b.Kind == FaceKind.Regular
+            && a.Name is { Length: > 0 } left && b.Name is { Length: > 0 } right
+            && !left.Equals(right, StringComparison.Ordinal);
+
+    internal static bool NamesAgree(Face a, Face b)
+        => a.Kind == FaceKind.Regular && b.Kind == FaceKind.Regular
+            && a.Name is { Length: > 0 } left && b.Name is { Length: > 0 } right
+            && left.Equals(right, StringComparison.Ordinal);
+
     internal static string DescribeFace(Face face)
     {
         if (face.Name is { Length: > 0 } name) return name;
@@ -212,6 +222,8 @@ internal static class MovePlanner
                 }
                 bool wildcard = a.Kind == b.Kind && a.Kind is FaceKind.Amber or FaceKind.Green;
                 if (a.Kind != b.Kind) continue;
+                if (NamesDisagree(a, b)) continue;
+                bool namedPair = NamesAgree(a, b);
                 if (a.Rank.HasValue && b.Rank.HasValue && a.Rank != b.Rank) continue;
                 if ((a.Rank.HasValue || b.Rank.HasValue) && a.RankHue is { } hueA && b.RankHue is { } hueB
                     && LightningReader.HueDistance(hueA, hueB) > 38) continue;
@@ -231,11 +243,12 @@ internal static class MovePlanner
                 }
 
                 double distance = special ? .035 : wildcard ? (mode == GameMode.ScoreAttack ? .09 : .135)
+                    : namedPair ? .04
                     : similarity.GetDistance(idxA, freeIndices[j], maxPossibleLimit);
-                if (distance > limit) continue;
+                if (!namedPair && distance > limit) continue;
                 // Character tiles share an identical red '萬' bottom half; verify the top rank glyph directly
                 // so neighboring ranks like 二萬 and 三萬 are never falsely paired.
-                if (!special && !wildcard && a.Kind == FaceKind.Regular && !a.Rank.HasValue && !b.Rank.HasValue
+                if (!namedPair && !special && !wildcard && a.Kind == FaceKind.Regular && !a.Rank.HasValue && !b.Rank.HasValue
                     && distance >= .08
                     && ((ClassifySuit(a) == SuitGroup.Character && ClassifySuit(b) == SuitGroup.Character)
                         || (similarity.IsBottomRedCharacter(idxA) && similarity.IsBottomRedCharacter(freeIndices[j])))
