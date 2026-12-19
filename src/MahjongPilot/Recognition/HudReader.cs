@@ -173,6 +173,10 @@ internal sealed partial class HudReader
             Rectangle.FromLTRB(0, stripY + w * 29 / 1000, w, bottom - w / 30), themeY) { Counters = counters };
     }
 
+    // A dead end is only the game card 「没有更多的匹配」. A missing pair on the board is not enough.
+    internal static bool IsDeadEndPopup(PixelImage image, NoMovesDialog dialog)
+        => dialog.UndoesLastPair || LooksLikeDeadEndCard(image);
+
     // 「没有更多的匹配」is a white heading on a teal panel. Its left button undoes the last pair.
     internal static bool LooksLikeDeadEndCard(PixelImage image)
     {

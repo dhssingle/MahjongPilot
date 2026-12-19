@@ -637,6 +637,10 @@ public sealed class GameTests
         explosion.SetPixel(124, 124, Color.FromArgb(11, 107, 100));
         Assert.False(HudReader.LooksLikeDeadEndCard(new PixelImage(explosion)));
         Assert.True(HudReader.LooksLikeNoMovesPanel(new PixelImage(explosion)));
+        Assert.True(HudReader.IsDeadEndPopup(new PixelImage(dialog), new NoMovesDialog(false, null)));
+        Assert.False(HudReader.IsDeadEndPopup(new PixelImage(explosion), new NoMovesDialog(true, null)));
+        Assert.True(HudReader.IsDeadEndPopup(new PixelImage(board), new NoMovesDialog(true, null, UndoesLastPair: true)));
+        Assert.False(HudReader.IsDeadEndPopup(new PixelImage(board), new NoMovesDialog(false, null)));
     }
 
     [Fact]

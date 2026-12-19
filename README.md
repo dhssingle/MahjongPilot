@@ -23,7 +23,7 @@ MahjongPilot 是一个 Windows 命令行工具，用于在 Microsoft Mahjong 中
 .\MahjongPilot.exe play --theme tranquility --style standard
 ```
 
-实机调试可用 `.\MahjongPilot.exe play --max-moves 1 --backtracks 0` 验证单步消牌。
+实机调试可用 `.\MahjongPilot.exe play --max-moves 1 --backtracks 0` 验证单步消牌。每一步日志会写出配对的牌型。找不到可靠配对时，只有游戏弹出「没有更多的匹配」才按死局重开；否则截图和识别结果写到 `%TEMP%\mahjong-sweep\unresolved`，留给人工核对。
 
 ## 连续清空每日挑战（`daily`）
 

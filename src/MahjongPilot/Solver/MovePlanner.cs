@@ -154,6 +154,26 @@ internal static class MovePlanner
         return SuitGroup.Unknown;
     }
 
+    internal static string DescribeFace(Face face)
+    {
+        if (face.Kind == FaceKind.Green) return "花";
+        if (face.Kind == FaceKind.Amber) return "季";
+        if (face.Kind == FaceKind.Gold) return "金";
+        if (face.Kind == FaceKind.Lightning) return "闪电";
+        string suit = ClassifySuit(face) switch
+        {
+            SuitGroup.Dot => "筒",
+            SuitGroup.Bamboo => "条",
+            SuitGroup.Character => "万",
+            SuitGroup.Wind => "风",
+            SuitGroup.Dragon => "箭",
+            SuitGroup.Flower => "花",
+            SuitGroup.Season => "季",
+            _ => "未知"
+        };
+        return face.Rank is { } rank ? $"{rank}{suit}" : suit;
+    }
+
     public static Move[] Find(BoardView board, GameMode mode, CancellationToken token, LightningCounter[]? countdowns = null, Face[]? preview = null, bool recovery = false, SuitGroup activeSuit = SuitGroup.Unknown, DeadEndMemory? deadEnds = null, Rectangle boardArea = default)
     {
         var pairs = new List<Move>();

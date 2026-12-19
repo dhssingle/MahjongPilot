@@ -1,4 +1,6 @@
 using System.Drawing;
+using System.Drawing.Imaging;
+using System.Text.Json;
 using MahjongPilot.Capture;
 using MahjongPilot.Recognition;
 
@@ -159,7 +161,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                     }
                 }
                 MarkBoardExhausted(branch, state);
-                return RestartInsteadOfUndo(state, "No further reliable matching pair was found.");
+                return HoldForReview(state, "No further reliable matching pair was found.");
             }
 
             using var current = desktop.Capture(window);
@@ -178,17 +180,17 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                 }
                 // The explosion card hides the countdown. A missing HUD used to abandon the
                 // challenge while 继续游戏 was still on screen.
-                if (hudReader.ReadNoMovesDialog(before, token).Present)
+                if (ConfirmedDeadEnd(before))
                 {
-                    Console.Error.WriteLine("No more matches on the board. Restarting the challenge.");
-                    return RestartInsteadOfUndo(state, "No further reliable matching pair was found.");
+                    Console.Error.WriteLine("The game reported no more matches.");
+                    return RestartInsteadOfUndo(state, "The game reported no more matches.");
                 }
                 return Stop("The HUD could not be verified before the planned move.");
             }
-            if (HudReader.LooksLikeNoMovesPanel(before) && hudReader.ReadNoMovesDialog(before, token).Present)
+            if (ConfirmedDeadEnd(before))
             {
-                Console.Error.WriteLine("No more matches on the board. Restarting the challenge.");
-                return RestartInsteadOfUndo(state, "No further reliable matching pair was found.");
+                Console.Error.WriteLine("The game reported no more matches.");
+                return RestartInsteadOfUndo(state, "The game reported no more matches.");
             }
             if (!SameProgress(live, state.Hud)
                 || !hinted && (!LooksLikeSameFace(state.Image, before, move.First) || !LooksLikeSameFace(state.Image, before, move.Second)))
@@ -290,10 +292,10 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                 bool stillPresent = LooksLikeSameFace(before, retryImage, move.First)
                     || LooksLikeSameFace(before, retryImage, move.Second);
                 bool progress = currentHud is not null && Accepted(live, currentHud);
-                if (HudReader.LooksLikeNoMovesPanel(retryImage) && hudReader.ReadNoMovesDialog(retryImage, token).Present)
+                if (ConfirmedDeadEnd(retryImage))
                 {
-                    Console.Error.WriteLine("No more matches on the board. Restarting the challenge.");
-                    return RestartInsteadOfUndo(state, "No further reliable matching pair was found.");
+                    Console.Error.WriteLine("The game reported no more matches.");
+                    return RestartInsteadOfUndo(state, "The game reported no more matches.");
                 }
                 // A selection highlight changes tile pixels without removing them. No tray change
                 // and no HUD progress means the click did not match; skip it instead of stopping.
@@ -308,10 +310,10 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                         return Stop($"The game did not confirm the pair ({move.A.X},{move.A.Y}) + ({move.B.X},{move.B.Y}).");
                     if (currentHud is null && !stillPresent)
                     {
-                        if (HudReader.LooksLikeNoMovesPanel(retryImage) && hudReader.ReadNoMovesDialog(retryImage, token).Present)
+                        if (ConfirmedDeadEnd(retryImage))
                         {
-                            Console.Error.WriteLine("No more matches on the board. Restarting the challenge.");
-                            return RestartInsteadOfUndo(state, "No further reliable matching pair was found.");
+                            Console.Error.WriteLine("The game reported no more matches.");
+                            return RestartInsteadOfUndo(state, "The game reported no more matches.");
                         }
                         return Stop($"The game did not confirm the pair ({move.A.X},{move.A.Y}) + ({move.B.X},{move.B.Y}).");
                     }
@@ -348,7 +350,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                 }
                 state = ReadBoard(resetImage, resetHud);
                 branch.Refresh(state.Moves);
-                Console.Error.WriteLine($"Skipped unchanged pair ({move.A.X},{move.A.Y}) + ({move.B.X},{move.B.Y}).");
+                Console.Error.WriteLine($"Skipped unchanged pair {DescribeMove(move)}.");
             }
             }
             catch (GameWindowFocusException) when (settings.Activate)
@@ -372,7 +374,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
             }
 
         }
-        return RestartInsteadOfUndo(state, "No solution was found in the explored moves.");
+        return HoldForReview(state, "No solution was found in the explored moves.");
     }
 
     private bool CommitConfirmedMove(Move move, Hud live, Hud next, PixelImage after,
@@ -388,7 +390,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
             lastScoreSuit = suit;
         }
         EvictRejectedNear(move.A, move.B, state.Board.TileWidth);
-        Console.Error.WriteLine($"Move {applied}: ({move.A.X},{move.A.Y}) + ({move.B.X},{move.B.Y})");
+        Console.Error.WriteLine($"Move {applied}: {DescribeMove(move)}");
         bool fastTimed = Timed(live.Mode);
         var settledImage = alreadySettled ? after : WaitForSettledBoard(after, live.Board, fastTimed);
         bool lastDailyPair = next.Mode == GameMode.DailyClassic && state.Board.Faces.Length == 2;
@@ -422,7 +424,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
             Console.Error.WriteLine($"Board scale {state.Board.TileWidth}px.");
         }
         bool deadEnd = state.Moves.Length == 0 || state.Board.TileWidth < branch.TileWidth * .58;
-        if (deadEnd && hudReader.ReadNoMovesDialog(state.Image, token).Present)
+        if (deadEnd && ConfirmedDeadEnd(state.Image))
             state = state with { Moves = [] };
         bool scaleZoomed = !deadEnd && state.Board.TileWidth > 0
             && Math.Abs(state.Board.TileWidth - branch.TileWidth) > branch.TileWidth * .12;
@@ -1269,6 +1271,86 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
         RememberVisibleDeadEnd(state);
         Console.Error.WriteLine($"Recorded {deadEndMemory.LastPairedTileCount} paired + {deadEndMemory.LastRelatedTileCount} related tiles before restarting.");
         return GiveUp(reason);
+    }
+
+    private bool ConfirmedDeadEnd(PixelImage image)
+        => HudReader.IsDeadEndPopup(image, hudReader.ReadNoMovesDialog(image, token));
+
+    private static string DescribeMove(Move move)
+        => $"{MovePlanner.DescribeFace(move.First)} ({move.A.X},{move.A.Y}) + {MovePlanner.DescribeFace(move.Second)} ({move.B.X},{move.B.Y})";
+
+    // The solver may miss a pair. That is not a dead end unless the game shows 「没有更多的匹配」.
+    private int HoldForReview(State state, string reason)
+    {
+        try
+        {
+            using var frame = desktop.Capture(window);
+            var image = new PixelImage(frame);
+            if (ConfirmedDeadEnd(image))
+            {
+                Console.Error.WriteLine("The game reported no more matches.");
+                return RestartInsteadOfUndo(state, "The game reported no more matches.");
+            }
+            string path = SaveUnresolved(image, state, reason);
+            return Stop($"Could not confirm a dead end from the game dialog. Saved {path} for review.");
+        }
+        catch (GameWindowFocusException)
+        {
+            return Stop("Could not confirm a dead end from the game dialog.");
+        }
+    }
+
+    private string SaveUnresolved(PixelImage image, State state, string reason)
+    {
+        string directory = Path.Combine(Path.GetTempPath(), "mahjong-sweep", "unresolved");
+        Directory.CreateDirectory(directory);
+        string stem = Path.Combine(directory, $"unresolved-{DateTime.Now:yyyyMMdd-HHmmss}");
+        string png = stem + ".png";
+        using (var bitmap = desktop.Capture(window))
+            bitmap.Save(png, ImageFormat.Png);
+
+        Hud? hud = hudReader.Read(image, state.Hud.Mode, token, state.Hud);
+        BoardView board = state.Board;
+        Move[] moves = state.Moves;
+        if (hud is not null)
+        {
+            bool allowGold = hud.Mode is GameMode.GoldenTiles or GameMode.Auto;
+            board = boardReader.Read(image, hud.Board, settings.Theme, settings.Style, token,
+                hud.ThemeSampleY, hud.Counters, allowGold: allowGold);
+            moves = MovePlanner.Find(board, hud.Mode, token, hud.Counters);
+        }
+
+        var record = new
+        {
+            Reason = reason,
+            Mode = (hud ?? state.Hud).Mode.ToString(),
+            Screenshot = png,
+            Faces = board.Faces.Select(face => new
+            {
+                face.Bounds.X,
+                face.Bounds.Y,
+                face.Bounds.Width,
+                face.Bounds.Height,
+                Kind = face.Kind.ToString(),
+                face.Available,
+                Label = MovePlanner.DescribeFace(face),
+                face.Rank
+            }),
+            Moves = moves.Select(move => new
+            {
+                First = MovePlanner.DescribeFace(move.First),
+                Second = MovePlanner.DescribeFace(move.Second),
+                Ax = move.A.X,
+                Ay = move.A.Y,
+                Bx = move.B.X,
+                By = move.B.Y,
+                Distance = Math.Round(move.Distance, 4)
+            })
+        };
+        string json = stem + ".json";
+        File.WriteAllText(json, JsonSerializer.Serialize(record, new JsonSerializerOptions { WriteIndented = true }));
+        Console.Error.WriteLine($"Saved unresolved board {png}");
+        return png;
     }
 
     private int GiveUp(string reason)
