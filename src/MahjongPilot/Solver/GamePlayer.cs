@@ -1240,7 +1240,9 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
             using var frame = desktop.Capture(window);
             var image = new PixelImage(frame);
             var dialog = hudReader.ReadNoMovesDialog(image, token);
-            if (dialog.Present || HudReader.LooksLikeNoMovesPanel(image))
+            // 继续游戏 on 「没有更多的匹配」undoes the last pair. Record the board and leave that button alone.
+            bool deadEndCard = dialog.UndoesLastPair || HudReader.LooksLikeDeadEndCard(image);
+            if (!deadEndCard && (dialog.Present || HudReader.LooksLikeNoMovesPanel(image)))
             {
                 Point resume = dialog.ContinueButton
                     ?? new Point(image.Width * 38 / 100, image.Height * 62 / 100);
@@ -1250,8 +1252,10 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                 image = WaitForSettledBoard(new PixelImage(resumed), state.Hud.Board);
             }
             bool allowGold = state.Hud.Mode is GameMode.GoldenTiles or GameMode.Auto;
-            BoardView deadBoard = boardReader.Read(image, state.Hud.Board, settings.Theme, settings.Style, token,
-                state.Hud.ThemeSampleY, state.Hud.Counters, allowGold: allowGold);
+            BoardView deadBoard = deadEndCard && state.Board.Faces.Length > 0
+                ? state.Board
+                : boardReader.Read(image, state.Hud.Board, settings.Theme, settings.Style, token,
+                    state.Hud.ThemeSampleY, state.Hud.Counters, allowGold: allowGold);
             deadEndMemory.RecordDeadEnd(deadBoard, state.Hud.Board, state.Hud.Mode);
         }
         catch (GameWindowFocusException)

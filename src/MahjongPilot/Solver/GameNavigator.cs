@@ -203,9 +203,13 @@ internal sealed class GameNavigator(
     private void DismissNoMovesDialog()
     {
         var (position, screen) = Observe();
-        bool named = screen.BlockingPrompt == "没有更多的匹配";
-        bool panel = HudReader.LooksLikeNoMovesPanel(screen.Image);
-        if (!named && !panel) return;
+        if (screen.LeaveDeadEnd() is { } end)
+        {
+            desktop.Click(position, GameScreen.Center(end));
+            WaitMs(550);
+            return;
+        }
+        if (!HudReader.LooksLikeNoMovesPanel(screen.Image)) return;
         Point resume = screen.ContinueGame() is { } button
             ? GameScreen.Center(button)
             : new Point(screen.Image.Width * 38 / 100, screen.Image.Height * 62 / 100);
@@ -369,10 +373,10 @@ internal sealed class GameNavigator(
             Rectangle? backButton = allowLeave ? screen.Back() : null;
             Rectangle? cancelIntro = screen.StartChallenge() is not null
                 ? screen.Locate("取消", screen.Area(0.45, 0.45, 0.85, 0.78)) : null;
-            Rectangle? button = !allowLeave
+            Rectangle? button = screen.LeaveDeadEnd() ?? (!allowLeave
                 ? screen.ResultDismiss() ?? screen.ContinueGame() ?? cancelIntro
                 : screen.HasLeavePrompt() ? screen.ConfirmLeave()
-                : screen.ResultDismiss() ?? screen.ContinueGame() ?? screen.ConfirmLeave() ?? cancelIntro ?? backButton;
+                : screen.ResultDismiss() ?? screen.ContinueGame() ?? screen.ConfirmLeave() ?? cancelIntro ?? backButton);
             bool clickedBack = backButton.HasValue && button == backButton;
             if (button is null)
             {

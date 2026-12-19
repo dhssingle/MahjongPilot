@@ -120,6 +120,15 @@ internal sealed class GameScreen(PixelImage image, TextWord[][] lines, GameTextR
 
     public Rectangle? ContinueGame() => Locate("继续游戏", Area(0.12, 0.28, 0.7, 0.78));
 
+    public Rectangle? EndGame() => Locate("结束游戏", Area(0.40, 0.45, 0.90, 0.85));
+
+    // 「继续游戏」on the no-matches card undoes the last pair. Leave through 「结束游戏」.
+    public Rectangle? LeaveDeadEnd()
+    {
+        if (BlockingPrompt != "没有更多的匹配" && !HudReader.LooksLikeDeadEndCard(Image)) return null;
+        return EndGame() ?? Area(0.52, 0.58, 0.74, 0.68);
+    }
+
     public bool HasLeavePrompt()
     {
         Rectangle notice = Area(0.22, 0.33, 0.82, 0.54);

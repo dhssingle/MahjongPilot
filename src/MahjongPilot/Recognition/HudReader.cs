@@ -6,7 +6,7 @@ using MahjongPilot.Capture;
 namespace MahjongPilot.Recognition;
 
 internal enum GameMode { Auto, Classic, DailyClassic, GoldenTiles, LightningTiles, MatchAttack, ScoreAttack }
-internal sealed record NoMovesDialog(bool Present, Point? ContinueButton);
+internal sealed record NoMovesDialog(bool Present, Point? ContinueButton, bool UndoesLastPair = false);
 internal sealed record Hud(GameMode Mode, int? Remaining, int? Matches, int? Score, int? Progress, int? Target,
     Rectangle Board, int ThemeSampleY)
 {
@@ -173,8 +173,8 @@ internal sealed partial class HudReader
             Rectangle.FromLTRB(0, stripY + w * 29 / 1000, w, bottom - w / 30), themeY) { Counters = counters };
     }
 
-    // The dead-end card is a white heading on a teal panel. Pixel check avoids OCR on every move.
-    internal static bool LooksLikeNoMovesPanel(PixelImage image)
+    // 「没有更多的匹配」is a white heading on a teal panel. Its left button undoes the last pair.
+    internal static bool LooksLikeDeadEndCard(PixelImage image)
     {
         int x = image.Width / 2;
         int headingY = image.Height * 42 / 100;
@@ -185,7 +185,13 @@ internal sealed partial class HudReader
         Rgb card = image[x, cardY];
         bool white = heading.Red > 220 && heading.Green > 220 && heading.Blue > 220;
         bool teal = card.Green > 110 && card.Blue > 100 && card.Red < 100 && card.Green > card.Red + 30;
-        if (white && teal) return true;
+        return white && teal;
+    }
+
+    // The dead-end card, or the lightning explosion card. Pixel check avoids OCR on every move.
+    internal static bool LooksLikeNoMovesPanel(PixelImage image)
+    {
+        if (LooksLikeDeadEndCard(image)) return true;
         // 「闪电手牌即将爆炸」is a translucent card: the heading is not solid white, but the
         // continue button is warm and the end button is teal.
         int buttonY = image.Height * 62 / 100;
@@ -207,23 +213,32 @@ internal sealed partial class HudReader
 
     internal static NoMovesDialog ParseNoMovesDialog(IReadOnlyList<TextWord[]> lines, int imageWidth)
     {
-        if (!lines.Any(line =>
+        bool present = false;
+        bool undoesLastPair = false;
+        foreach (TextWord[] line in lines)
         {
             string heading = Normalize(string.Concat(line.Select(word => word.Text)));
-            return heading.Contains("没有更多的匹配") || heading.Contains("nomorematches") || heading.Contains("nomoremoves")
-                || heading.Contains("即将爆炸") || heading.Contains("达到0值") || heading.Contains("abouttoexplode");
-        })) return new NoMovesDialog(false, null);
+            bool noMatches = heading.Contains("没有更多的匹配") || heading.Contains("nomorematches") || heading.Contains("nomoremoves");
+            if (noMatches)
+            {
+                present = true;
+                undoesLastPair = true;
+            }
+            else if (heading.Contains("即将爆炸") || heading.Contains("达到0值") || heading.Contains("abouttoexplode"))
+                present = true;
+        }
+        if (!present) return new NoMovesDialog(false, null);
 
         foreach (TextWord word in lines.SelectMany(line => line))
         {
             string label = Normalize(word.Text);
             if (!label.Contains("继续游戏") && !label.Contains("continue")) continue;
             Rectangle control = word.Bounds;
-            // A box that also covers 结束游戏 is clicked on its left side, the continue button.
+            // A box that also covers 结束游戏 is the left button. On a dead-end card that button undoes.
             int width = control.Width > imageWidth / 3 ? control.Width / 3 : control.Width;
-            return new NoMovesDialog(true, new Point(control.X + width / 2, control.Y + control.Height / 2));
+            return new NoMovesDialog(true, new Point(control.X + width / 2, control.Y + control.Height / 2), undoesLastPair);
         }
-        return new NoMovesDialog(true, null);
+        return new NoMovesDialog(true, null, undoesLastPair);
     }
 
     public bool IsAutoCompleting(PixelImage image, GameMode mode, CancellationToken token)

@@ -604,6 +604,7 @@ public sealed class GameTests
         TextWord[][] modalWithoutButton = [[new TextWord("没有更多的匹配", new Rectangle(500, 420, 200, 40))]];
         NoMovesDialog blocked = HudReader.ParseNoMovesDialog(modalWithoutButton, 1500);
         Assert.True(blocked.Present);
+        Assert.True(blocked.UndoesLastPair);
         Assert.Null(blocked.ContinueButton);
 
         TextWord[][] modalWithButton =
@@ -613,6 +614,7 @@ public sealed class GameTests
         ];
         NoMovesDialog resumable = HudReader.ParseNoMovesDialog(modalWithButton, 1500);
         Assert.True(resumable.Present);
+        Assert.True(resumable.UndoesLastPair);
         Assert.NotNull(resumable.ContinueButton);
     }
 
@@ -624,13 +626,16 @@ public sealed class GameTests
         using (var graphics = Graphics.FromImage(dialog)) graphics.Clear(Color.FromArgb(41, 159, 151));
         dialog.SetPixel(100, 84, Color.White);
         using (var graphics = Graphics.FromImage(board)) graphics.Clear(Color.FromArgb(8, 12, 22));
+        Assert.True(HudReader.LooksLikeDeadEndCard(new PixelImage(dialog)));
         Assert.True(HudReader.LooksLikeNoMovesPanel(new PixelImage(dialog)));
+        Assert.False(HudReader.LooksLikeDeadEndCard(new PixelImage(board)));
         Assert.False(HudReader.LooksLikeNoMovesPanel(new PixelImage(board)));
 
         using var explosion = new Bitmap(200, 200);
         using (var graphics = Graphics.FromImage(explosion)) graphics.Clear(Color.FromArgb(12, 75, 75));
         explosion.SetPixel(76, 124, Color.FromArgb(205, 199, 172));
         explosion.SetPixel(124, 124, Color.FromArgb(11, 107, 100));
+        Assert.False(HudReader.LooksLikeDeadEndCard(new PixelImage(explosion)));
         Assert.True(HudReader.LooksLikeNoMovesPanel(new PixelImage(explosion)));
     }
 
@@ -1418,6 +1423,7 @@ public sealed class GameTests
         ];
         NoMovesDialog modal = HudReader.ParseNoMovesDialog(lines, 1500);
         Assert.True(modal.Present);
+        Assert.False(modal.UndoesLastPair);
         Assert.NotNull(modal.ContinueButton);
         Assert.True(continueBox.Contains(modal.ContinueButton!.Value));
     }
@@ -1555,6 +1561,8 @@ public sealed class GameTests
         ]);
         Assert.Equal("没有更多的匹配", screen.BlockingPrompt);
         Assert.Equal(new Rectangle(430, 680, 250, 56), screen.ContinueGame());
+        Assert.Equal(new Rectangle(760, 680, 250, 56), screen.EndGame());
+        Assert.Equal(screen.EndGame(), screen.LeaveDeadEnd());
         Assert.False(screen.HasLeavePrompt());
         Assert.Null(screen.ConfirmLeave());
     }
