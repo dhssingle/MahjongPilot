@@ -147,9 +147,12 @@ internal static class DailyCommand
                 ? final.Where(day => day.Date == singleFinal).ToArray()
                 : final;
             int remaining = checkedFinal.Count(day => day.Availability is ChallengeAvailability.Pending or ChallengeAvailability.Unknown);
-            bool failed = results.Any(result => result.Status == "failed");
-            return remaining == 0 && !failed ? Finish("complete", null, 0)
-                : Finish("stopped", $"{remaining} date(s) still have unfinished or unverified challenges.", 1);
+            int failedCount = results.Count(result => result.Status is "failed" or "unverified");
+            if (remaining == 0 && failedCount == 0) return Finish("complete", null, 0);
+            var reasons = new List<string>();
+            if (remaining > 0) reasons.Add($"{remaining} date(s) still have unfinished or unverified challenges.");
+            if (failedCount > 0) reasons.Add($"{failedCount} challenge(s) failed or were not confirmed.");
+            return Finish("stopped", string.Join(" ", reasons), 1);
 
             void PlayDate(DateOnly date, RunControl runControl, GameNavigator nav, Settings playSettings)
             {
@@ -157,14 +160,20 @@ internal static class DailyCommand
                 foreach (GameMode mode in ChallengeCalendar.Modes)
                 {
                     EnsureSameDate(today);
-                    ChallengeCard card = cards.Single(item => item.Mode == mode);
-                    for (int retry = 0; retry < 3 && (card.Availability == ChallengeAvailability.Unknown
+                    ChallengeCard? card = null;
+                    bool recorded = false;
+                    try
+                    {
+                    card = cards.SingleOrDefault(item => item.Mode == mode);
+                    for (int retry = 0; retry < 3 && (card is null || card.Availability == ChallengeAvailability.Unknown
                         || (card.Availability == ChallengeAvailability.Pending && card.Difficulty is null)); retry++)
                     {
                         runControl.Wait(650);
                         cards = Refresh(nav, date);
-                        card = cards.Single(item => item.Mode == mode);
+                        card = cards.SingleOrDefault(item => item.Mode == mode);
                     }
+                    if (card is null)
+                        throw new InvalidOperationException($"The {mode} card on {date:yyyy-MM-dd} was not recognized.");
                     if (card.Availability is ChallengeAvailability.Completed or ChallengeAvailability.Unavailable)
                     {
                         results.Add(new(date, mode, card.Difficulty,
@@ -172,8 +181,6 @@ internal static class DailyCommand
                         WriteReport("running", null);
                         continue;
                     }
-                    try
-                    {
                     if (card.Availability != ChallengeAvailability.Pending || card.Difficulty is null)
                         throw new InvalidOperationException($"Could not confirm the {mode} challenge on {date:yyyy-MM-dd}.");
 
@@ -200,15 +207,24 @@ internal static class DailyCommand
                         {
                             runControl.Wait(600);
                             cards = Refresh(nav, date);
-                            if (cards.Single(item => item.Mode == mode).Availability == ChallengeAvailability.Completed)
+                            if (cards.SingleOrDefault(item => item.Mode == mode)?.Availability == ChallengeAvailability.Completed)
                             {
                                 confirmedComplete = true;
                                 break;
                             }
                         }
                         if (!confirmedComplete)
-                            throw new InvalidOperationException($"The completion mark on {date:yyyy-MM-dd} {mode} was not confirmed.");
+                        {
+                            results.Add(new(date, mode, difficulty, "unverified", moves,
+                                "The board was cleared but the calendar completion mark was not confirmed."));
+                            recorded = true;
+                            WriteReport("running", null);
+                            messages.WriteLine($"Unverified {date:yyyy-MM-dd} {mode} ({moves} moves): completion mark not seen.");
+                            messages.Flush();
+                            continue;
+                        }
                         results.Add(new(date, mode, difficulty, "completed", moves));
+                        recorded = true;
                         WriteReport("running", null);
                         messages.WriteLine($"Completed {date:yyyy-MM-dd} {mode} ({moves} moves).");
                         messages.Flush();
@@ -216,6 +232,7 @@ internal static class DailyCommand
                     else
                     {
                         results.Add(new(date, mode, difficulty, "failed", moves, reason));
+                        recorded = true;
                         Directory.CreateDirectory(outputDirectory);
                         SaveFailure(desktop, handle, outputDirectory, $"{date:yyyy-MM-dd}-{mode}.png");
                         WriteReport("running", null);
@@ -226,20 +243,22 @@ internal static class DailyCommand
                         cards = Refresh(nav, date);
                     }
                     }
-                    catch (InvalidOperationException ex)
+                    catch (InvalidOperationException ex) when (ex is not GameWindowFocusException)
                     {
                         messages.WriteLine($"Skipped {date:yyyy-MM-dd} {mode}: {ex.Message}");
                         messages.Flush();
-                        results.Add(new(date, mode, card.Difficulty, "failed", 0, ex.Message));
-                        Directory.CreateDirectory(outputDirectory);
-                        SaveFailure(desktop, handle, outputDirectory, $"{date:yyyy-MM-dd}-{mode}.png");
-                        WriteReport("running", null);
+                        if (!recorded)
+                        {
+                            results.Add(new(date, mode, card?.Difficulty, "failed", 0, ex.Message));
+                            SaveFailure(desktop, handle, outputDirectory, $"{date:yyyy-MM-dd}-{mode}.png");
+                            WriteReport("running", null);
+                        }
                         try
                         {
                             nav.DismissUntil(screen => HasDailyTabs(screen, today), "returning to the calendar after an interruption");
                             cards = Refresh(nav, date);
                         }
-                        catch (InvalidOperationException recover)
+                        catch (InvalidOperationException recover) when (recover is not GameWindowFocusException)
                         {
                             messages.WriteLine(recover.Message);
                             messages.Flush();
@@ -327,6 +346,7 @@ internal static class DailyCommand
                 Completed = results.Count(result => result.Status == "completed"),
                 AlreadyComplete = results.Count(result => result.Status == "alreadyComplete"),
                 Failed = results.Count(result => result.Status == "failed"),
+                Unverified = results.Count(result => result.Status == "unverified"),
                 Unavailable = results.Count(result => result.Status == "unavailable"),
                 Results = results,
                 Calendar = status == "dryRun" ? overview?.Select(day => new { day.Date, day.Availability }).ToArray() : null,
@@ -422,9 +442,10 @@ internal static class DailyCommand
             Directory.CreateDirectory(outputDirectory);
             image.Save(path, ImageFormat.Png);
         }
-        catch (InvalidOperationException)
+        catch (Exception error) when (error is not OperationCanceledException)
         {
-            // The window may already be gone. The exception text is the useful record.
+            // Best effort: the window may be gone, the desktop locked, or the disk unavailable.
+            // The exception text in the report is the useful record.
         }
     }
 }
