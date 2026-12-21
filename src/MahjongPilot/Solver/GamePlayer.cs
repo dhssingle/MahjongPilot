@@ -6,27 +6,56 @@ using MahjongPilot.Recognition;
 
 namespace MahjongPilot.Solver;
 
-internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, Settings settings, CancellationToken token, RunControl? control = null, DeadEndMemory? carriedMemory = null, Dictionary<ulong, int>? carriedExhausted = null)
+internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, Settings settings, CancellationToken token,
+    RunControl? control = null, DeadEndMemory? carriedMemory = null,
+    GamePlayer.ClassicBudget? carriedClassicBudget = null, string? unresolvedDirectory = null)
 {
     private readonly HudReader hudReader = new();
     private readonly BoardReader boardReader = new();
-    private int applied, rereads, consecutiveSkips, undoRescues;
+    private int applied, rereads, consecutiveSkips, undoRescues, dailyBacktracks;
+    private readonly ClassicBudget classicBudget = carriedClassicBudget ?? new(settings.Backtracks);
     private Face[] lightningPreview = [];
     private MovePlanner.SuitGroup lastScoreSuit;
     private readonly DeadEndMemory deadEndMemory = carriedMemory ?? new();
     private readonly List<Point> knownSlots = [];
     private int slotScale;
-    private readonly Dictionary<ulong, int> exhaustedBoards = carriedExhausted ?? [];
+    private readonly Dictionary<ulong, int> exhaustedBoards = [];
+    private readonly Stack<Branch> history = new();
     private readonly Dictionary<(Point First, Point Second), (Rgb[] First, Rgb[] Second)> rejectedPairs = [];
+    private string? currentStateKey;
+    private string? pendingStateKey;
+    private Move? pendingMove;
+    private int pendingTileWidth;
+    private Rectangle pendingBoardArea;
+    private GameMode pendingMode;
+    private int checkpointIndex;
+    private int pendingCheckpointIndex = -1;
+    private KnownBoardModel.RunTracker? boardTracker;
+    private OfflinePlan? activeOfflinePlan;
+    private int offlinePlanStep;
+    private bool modelDirty;
+    private int offlineResolves;
+    private readonly HashSet<(int, int)> blockedOfflineRootPairs = [];
 
     public int AppliedMoves => applied;
+    public int UndonePairs { get; private set; }
+    public int Shuffles { get; private set; }
     public string? StopReason { get; private set; }
     public bool RestartRequested { get; private set; }
+    public bool NeedsRetry { get; private set; }
     public DeadEndMemory DeadEnds => deadEndMemory;
     public Dictionary<ulong, int> ExhaustedBoards => exhaustedBoards;
 
     internal static bool ShouldRestartAfterUndos(int restartsUsed, int restartLimit = 10)
         => restartsUsed < restartLimit;
+
+    internal static bool ShouldRestartAfterUnverified(bool needsRetry, int appliedMoves,
+        int restartsUsed, int restartLimit = 10)
+        => needsRetry && appliedMoves > 0 && ShouldRestartAfterUndos(restartsUsed, restartLimit);
+
+    internal static bool ShouldUseHint(bool enabled, bool hintUsed,
+        bool hasReliableCandidate, bool canReadHint)
+        => enabled && !hintUsed && !hasReliableCandidate && canReadHint;
 
     public int Run()
     {
@@ -59,8 +88,11 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
             state = ReadBoard(new PixelImage(deselected), hud);
         }
 
-        var history = new Stack<Branch>();
-        history.Push(new Branch(state.Hud, state.Moves, state.Board.TileWidth));
+        history.Push(new Branch(state.Hud, state.Moves, state.Board.TileWidth)
+        {
+            StateKey = currentStateKey,
+            BoardArea = state.Hud.Board
+        });
         while (history.TryPeek(out var branch))
         {
             try
@@ -82,7 +114,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                 return 0;
             }
 
-            Move? move = branch.Next();
+            Move? move = branch.Next(allowUncertain: false);
             if (move is not null && branch.HasCanonicalHash)
             {
                 int? expectedScore = state.Hud.Mode switch
@@ -116,14 +148,14 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                 {
                     state = ReadBoard(imageAfterWait, rescanHud, recovery: true);
                     branch.Refresh(state.Moves);
-                    move = branch.Next();
+                    move = branch.Next(allowUncertain: false);
                     if (move is not null)
                         Console.Error.WriteLine("Found another candidate after rescanning the board.");
                 }
             }
             bool hinted = false;
-            if (move is null && settings.Hints && state.Hud is { Mode: GameMode.Classic, Matches: > 0 }
-                && !branch.HintUsed && state.Board.TileWidth > 0)
+            if (move is null && ShouldUseHint(settings.Hints, branch.HintUsed,
+                branch.HasReliableNext(), CanReadHint(state.Hud)))
             {
                 move = ReadHint(state, out bool clicked);
                 if (clicked) branch.HintUsed = true;
@@ -132,6 +164,14 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
             }
             if (move is null)
             {
+                move = branch.Next(allowUncertain: true);
+                if (move?.Uncertain == true)
+                    Console.Error.WriteLine("Trying a low-confidence pair after reliable pairs and hints were exhausted.");
+            }
+            if (move is null)
+            {
+                if (CanRecoverClassic(state.Hud.Mode) && TryRecoverClassic(history, ref state))
+                    continue;
                 if (applied > 0)
                 {
                     if (IsCascadeOrWin(state.Image, state.Hud.Mode))
@@ -152,7 +192,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                         WaitMs(180);
                         using var liveCheck2 = desktop.Capture(window);
                         var check2Image = new PixelImage(liveCheck2);
-                        if (BoardGridDiff(liveCheckImage, check2Image, state.Hud.Board) >= 14
+                        if ((state.Board.Faces.Length == 0 || BoardGridDiff(liveCheckImage, check2Image, state.Hud.Board) >= 14)
                             && WaitForWin(state.Hud.Mode, check2Image, 45))
                         {
                             Console.Error.WriteLine($"Game completed after {applied} verified moves.");
@@ -161,7 +201,12 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                     }
                 }
                 MarkBoardExhausted(branch, state);
-                return HoldForReview(state, "No further reliable matching pair was found.");
+                if (CanBacktrackDaily(state.Hud.Mode))
+                {
+                    if (TryBacktrackDaily(ref state, out bool continued)) continue;
+                    if (continued) return RestartInsteadOfUndo(state, "The daily undo could not be verified.");
+                }
+                return HoldForReview(state, "No further reliable matching pair was found.", history);
             }
 
             using var current = desktop.Capture(window);
@@ -171,6 +216,8 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                 && LooksLikeSameFace(state.Image, before, move.Second)
                 && !UndoTray.Changed(state.Image, before, state.Hud.Board);
             var live = unchanged ? state.Hud : hudReader.Read(before, state.Hud.Mode, token, state.Hud);
+            if (IsClassicSecondChance(before, state.Hud.Mode, requireColors: live is not null)
+                && DeferClassicDeadEnd(branch, state.Hud.Mode)) continue;
             if (live is null)
             {
                 if (applied > 0 && hudReader.IsWin(before, state.Hud.Mode, token))
@@ -178,17 +225,29 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                     Console.Error.WriteLine($"Game completed after {applied} verified moves.");
                     return 0;
                 }
-                // The explosion card hides the countdown. A missing HUD used to abandon the
-                // challenge while 继续游戏 was still on screen.
-                if (ConfirmedDeadEnd(before))
+                if (IsDeadEndOrNonLightningNoMoves(before, state.Hud.Mode))
                 {
+                    if (DeferDeadEnd(branch, state.Hud.Mode)) continue;
                     Console.Error.WriteLine("The game reported no more matches.");
                     return RestartInsteadOfUndo(state, "The game reported no more matches.");
                 }
+                // The explosion card hides the countdown. A missing HUD used to abandon the
+                // challenge while 继续游戏 was still on screen.
+                if (ShouldContinueWarning(state.Hud.Mode, HudReader.LooksLikeNoMovesPanel(before), confirmedDeadEnd: false)
+                    && TryContinueWarning(ref state, branch, before))
+                    continue;
+                // The HUD can disappear before the dead-end or result card has finished fading in.
+                if (++rereads <= 4)
+                {
+                    WaitMs(150);
+                    continue;
+                }
                 return Stop("The HUD could not be verified before the planned move.");
             }
-            if (ConfirmedDeadEnd(before))
+            if ((live is not { Mode: GameMode.Classic, Matches: > 0 } || HudReader.LooksLikeNoMovesPanel(before))
+                && ConfirmedDeadEnd(before))
             {
+                if (DeferDeadEnd(branch, live.Mode)) continue;
                 Console.Error.WriteLine("The game reported no more matches.");
                 return RestartInsteadOfUndo(state, "The game reported no more matches.");
             }
@@ -202,9 +261,17 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                     return 0;
                 }
                 if (++rereads > 5 || applied == 0 && UndoTray.Changed(state.Image, before, live.Board))
+                {
+                    if (live.Mode == GameMode.DailyClassic && applied >= 15 && state.Board.Faces.Length <= 18
+                        && WaitForWin(live.Mode, before))
+                    {
+                        Console.Error.WriteLine($"Game completed after {applied} verified moves.");
+                        return 0;
+                    }
                     return Stop(!SameProgress(live, state.Hud)
                         ? "The HUD progress changed before the planned move."
                         : "The visible tiles changed before the planned move.");
+                }
                 WaitMs(120);
                 using var refreshed = desktop.Capture(window);
                 var refreshedImage = new PixelImage(refreshed);
@@ -216,6 +283,14 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
 
             branch.RecordAttempt(move);
             branch.Before = (Sample(before, move.First), Sample(before, move.Second));
+            pendingStateKey = currentStateKey;
+            pendingMove = move;
+            pendingTileWidth = state.Board.TileWidth;
+            pendingBoardArea = state.Hud.Board;
+            pendingMode = state.Hud.Mode;
+            pendingCheckpointIndex = deadEndMemory.IsCheckpointMove(checkpointIndex,
+                currentStateKey ?? "", move, pendingTileWidth, pendingBoardArea, pendingMode)
+                ? checkpointIndex : -1;
             bool timed = Timed(live.Mode);
             desktop.Click(window, move.A);
             WaitMs(timed ? 16 : 38);
@@ -264,7 +339,11 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                     || live.Remaining is null && trayChanged && (changed || HasTrayPair())))
                 {
                     if (CommitConfirmedMove(move, live, next, after, branch, history, ref state, alreadySettled: false))
+                    {
+                        RecordPendingOutcome(true);
                         return 0;
+                    }
+                    RecordPendingOutcome(true);
                     confirmed = true;
                     break;
                 }
@@ -274,6 +353,8 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                 using var unsettled = desktop.Capture(window);
                 var retryImage = WaitForSettledBoard(new PixelImage(unsettled), live.Board, timed);
                 var currentHud = hudReader.Read(retryImage, live.Mode, token, live);
+                if (IsClassicSecondChance(retryImage, live.Mode, requireColors: currentHud is not null)
+                    && DeferClassicDeadEnd(branch, live.Mode)) continue;
                 bool bothVanished = FaceChange(before, retryImage, move.First) > 18 && FaceChange(before, retryImage, move.Second) > 18;
                 if (currentHud is null && bothVanished && WaitForWin(live.Mode, retryImage))
                 {
@@ -281,25 +362,38 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                     return 0;
                 }
                 bool retryTrayChanged = UndoTray.Changed(before, retryImage, live.Board);
-                if (bothVanished && currentHud is not null
+                bool classicCountUnchanged = live.Mode == GameMode.Classic && live.Remaining is { } remaining
+                    && currentHud?.Remaining == remaining;
+                bool classicPairInTray = live.Mode == GameMode.Classic && retryTrayChanged
+                    && currentHud is not null && Accepted(live, currentHud)
+                    && UndoTray.ContainsPair(retryImage, live.Board, move, settings.Style);
+                if ((bothVanished || classicPairInTray) && currentHud is not null
                     && ((Accepted(live, currentHud) && (live.Remaining.HasValue || retryTrayChanged))
                         || (live.Remaining is null && retryTrayChanged && UndoTray.ContainsPair(retryImage, live.Board, move, settings.Style))))
                 {
                     if (CommitConfirmedMove(move, live, currentHud, retryImage, branch, history, ref state, alreadySettled: true))
+                    {
+                        RecordPendingOutcome(true);
                         return 0;
+                    }
+                    RecordPendingOutcome(true);
                     continue;
                 }
                 bool stillPresent = LooksLikeSameFace(before, retryImage, move.First)
                     || LooksLikeSameFace(before, retryImage, move.Second);
                 bool progress = currentHud is not null && Accepted(live, currentHud);
-                if (ConfirmedDeadEnd(retryImage))
+                if (IsDeadEndOrNonLightningNoMoves(retryImage, live.Mode))
                 {
+                    if (DeferDeadEnd(branch, live.Mode)) continue;
+                    RecordPendingOutcome(false);
                     Console.Error.WriteLine("The game reported no more matches.");
                     return RestartInsteadOfUndo(state, "The game reported no more matches.");
                 }
-                // A selection highlight changes tile pixels without removing them. No tray change
-                // and no HUD progress means the click did not match; skip it instead of stopping.
-                if (!retryTrayChanged && !progress)
+                if (ShouldContinueWarning(live.Mode, HudReader.LooksLikeNoMovesPanel(retryImage), confirmedDeadEnd: false)
+                    && TryContinueWarning(ref state, branch, retryImage))
+                    continue;
+                // Selection and tray animations can change pixels even when the classic tile count stays put.
+                if (classicCountUnchanged || !retryTrayChanged && !progress)
                 {
                     if (currentHud is null) currentHud = live;
                 }
@@ -312,6 +406,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                     {
                         if (ConfirmedDeadEnd(retryImage))
                         {
+                            if (DeferDeadEnd(branch, live.Mode)) continue;
                             Console.Error.WriteLine("The game reported no more matches.");
                             return RestartInsteadOfUndo(state, "The game reported no more matches.");
                         }
@@ -328,18 +423,31 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                 }
                 using var reset = WaitForFrame();
                 var resetImage = WaitForSettledBoard(new PixelImage(reset), live.Board, timed);
+                if (IsDeadEndOrNonLightningNoMoves(resetImage, live.Mode))
+                {
+                    if (DeferDeadEnd(branch, live.Mode)) continue;
+                    RecordPendingOutcome(false);
+                    Console.Error.WriteLine("The game reported no more matches.");
+                    return RestartInsteadOfUndo(state, "The game reported no more matches.");
+                }
+                if (ShouldContinueWarning(live.Mode, HudReader.LooksLikeNoMovesPanel(resetImage), confirmedDeadEnd: false)
+                    && TryContinueWarning(ref state, branch, resetImage))
+                    continue;
                 Hud? resetHud = hudReader.Read(resetImage, live.Mode, token, live);
                 bool resetStillPresent = LooksLikeSameFace(before, resetImage, move.First)
                     || LooksLikeSameFace(before, resetImage, move.Second);
-                bool resetTrayAbort = UndoTray.Changed(before, resetImage, live.Board)
+                bool resetCountUnchanged = classicCountUnchanged && resetHud?.Remaining == live.Remaining;
+                bool resetTrayAbort = !resetCountUnchanged && UndoTray.Changed(before, resetImage, live.Board)
                     && (!resetStillPresent || (resetHud is not null && Accepted(live, resetHud)));
                 if (resetTrayAbort || (resetHud is null && !resetStillPresent))
                     return Stop("The board could not be verified after clearing the selection.");
                 if (resetHud is null) resetHud = currentHud ?? live;
                 bool trayQuiet = !UndoTray.Changed(before, resetImage, live.Board);
-                if (!hinted && trayQuiet && (resetStillPresent
-                    || (LooksLikeSameFace(before, resetImage, move.First) && LooksLikeSameFace(before, resetImage, move.Second))))
+                if (!hinted && (trayQuiet || resetCountUnchanged) && resetStillPresent)
+                {
                     rejectedPairs[(move.A, move.B)] = branch.Before.Value;
+                    RecordPendingOutcome(false);
+                }
                 if (++consecutiveSkips >= 12)
                 {
                     consecutiveSkips = 0;
@@ -374,7 +482,226 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
             }
 
         }
-        return HoldForReview(state, "No solution was found in the explored moves.");
+        return HoldForReview(state, "No solution was found in the explored moves.", history);
+    }
+
+    private bool CanRecoverClassic(GameMode mode)
+        => mode == GameMode.Classic && (settings.Shuffle || classicBudget.BacktracksLeft > 0);
+
+    private bool IsClassicSecondChance(PixelImage image, GameMode mode, bool requireColors)
+        => CanRecoverClassic(mode) && (!requireColors || ClassicScreen.LooksLikeShuffleDialog(image))
+            && ClassicScreen.IsSecondChance(GameScreen.Read(new GameTextReader(), image, token));
+
+    private bool DeferClassicDeadEnd(Branch branch, GameMode mode)
+        => CanRecoverClassic(mode) && DeferBoardReview(branch);
+
+    private bool DeferDeadEnd(Branch branch, GameMode mode)
+        => (CanRecoverClassic(mode) || CanBacktrackDaily(mode)) && DeferBoardReview(branch);
+
+    private static bool DeferBoardReview(Branch branch)
+    {
+        branch.Refresh([]);
+        branch.Rescanned = branch.HintUsed = true;
+        return true;
+    }
+
+    private bool CanBacktrackDaily(GameMode mode)
+    {
+        // Daily retries restart the deterministic challenge and reuse the route ledger.
+        // The in-board undo tray is reserved for the explicit classic command, where
+        // the tray can be verified precisely.
+        _ = mode;
+        return false;
+    }
+
+    private bool TryBacktrackDaily(ref State state, out bool continued)
+    {
+        continued = false;
+        using var frame = desktop.Capture(window);
+        var before = new PixelImage(frame);
+        var dialog = hudReader.ReadNoMovesDialog(before, token);
+        if (!HudReader.IsDeadEndPopup(before, dialog)) return false;
+
+        Branch child = history.Peek();
+        Branch parent = history.Skip(1).First();
+        Branch pivot = child.Last is not null && child.Before is not null ? child : parent;
+        if (pivot.Last is not { } last || pivot.Before is not { } previous) return false;
+        int depth = ClassicUndoDepth(history);
+        dailyBacktracks++;
+        continued = true;
+        Point resume = dialog.ContinueButton ?? new Point(before.Width * 38 / 100, before.Height * 62 / 100);
+        desktop.Click(window, resume);
+        using var next = WaitForFrame();
+        var image = WaitForSettledBoard(new PixelImage(next), state.Hud.Board);
+        var live = hudReader.Read(image, state.Hud.Mode, token);
+        if (live is null || !IsRestoredFaceMatch(image, last.First, previous.First)
+            || !IsRestoredFaceMatch(image, last.Second, previous.Second))
+            return false;
+
+        if (pivot == parent) history.Pop();
+        UndonePairs++;
+        EvictRejectedNear(last.A, last.B, state.Board.TileWidth);
+        state = ReadBoard(image, live, recovery: true);
+        pivot.Refresh(state.Moves);
+        if (depth > 1 || pivot.Next() is null)
+        {
+            int earlier = Math.Clamp(depth - (pivot == parent ? 1 : 0), 1, UndoTray.VisiblePage);
+            State? restored = Rollback(state, history, earlier, out int undone);
+            UndonePairs += undone;
+            if (restored is null) return ResumeFromLiveBoard(history, ref state);
+            state = restored;
+            Console.Error.WriteLine($"Verified daily undo of {undone + 1} pairs.");
+        }
+        else
+        {
+            Console.Error.WriteLine("Verified daily undo of the last pair.");
+        }
+        history.Peek().PreferAlternative();
+        rereads = consecutiveSkips = 0;
+        return true;
+    }
+
+    private bool TryRecoverClassic(Stack<Branch> history, ref State state)
+    {
+        var text = new GameTextReader();
+        Rectangle boardArea = state.Hud.Board;
+        GameScreen screen = ReadScreen(text);
+        bool secondChance = ClassicScreen.IsSecondChance(screen);
+        Rectangle? deadEnd = screen.LeaveDeadEnd();
+        Hud? pile = hudReader.Read(screen.Image, GameMode.Classic, token, state.Hud);
+        if (!secondChance && deadEnd is null && pile is not { Remaining: > 0, Matches: 0 }) return false;
+
+        int undoDepth = classicBudget.BacktracksLeft > 0 ? ClassicUndoDepth(history) : 0;
+        bool tryUndoFirst = undoDepth > 0 && undoDepth <= 14 && state.Hud.Remaining <= 40;
+        int? stock = secondChance ? 0 : ClassicScreen.ShuffleStock(screen.Image, state.Hud.Board);
+        if (deadEnd is not null)
+        {
+            Rectangle resume = screen.ContinueGame() ?? screen.Area(.27, .585, .53, .665);
+            desktop.Click(window, GameScreen.Center(resume));
+            WaitMs(450);
+            screen = ReadScreen(text);
+            stock = ClassicScreen.ShuffleStock(screen.Image, state.Hud.Board);
+            secondChance = ClassicScreen.IsSecondChance(screen);
+        }
+
+        if (tryUndoFirst || (undoDepth > 0 && (!settings.Shuffle || stock != 1)))
+        {
+            if (secondChance && ClassicScreen.DialogButton(screen, accept: false) is { } decline)
+            {
+                desktop.Click(window, GameScreen.Center(decline));
+                WaitMs(450);
+                screen = ReadScreen(text);
+            }
+            if (screen.LeaveDeadEnd() is not null)
+            {
+                Rectangle continueGame = screen.ContinueGame() ?? screen.Area(.27, .585, .53, .665);
+                desktop.Click(window, GameScreen.Center(continueGame));
+                WaitMs(450);
+                screen = ReadScreen(text);
+            }
+            pile = hudReader.Read(screen.Image, GameMode.Classic, token, state.Hud);
+            if (pile is { Remaining: > 0, Matches: 0 } && pile.Remaining == state.Hud.Remaining)
+            {
+                classicBudget.BacktracksLeft--;
+                MarkBoardExhausted(history.Peek(), state);
+                var restored = Rollback(state, history, undoDepth, out int actualUndone);
+                UndonePairs += actualUndone;
+                if (restored is not null)
+                {
+                    state = restored;
+                    history.Peek().PreferAlternative();
+                    consecutiveSkips = rereads = 0;
+                    Console.Error.WriteLine($"Verified classic undo of {actualUndone} pairs. Replanning with the previous pairing excluded.");
+                    return true;
+                }
+                if (ResumeFromLiveBoard(history, ref state)) return true;
+                screen = ReadScreen(text);
+                secondChance = ClassicScreen.IsSecondChance(screen);
+                stock = ClassicScreen.ShuffleStock(screen.Image, state.Hud.Board);
+            }
+        }
+
+        if (!settings.Shuffle || classicBudget.Shuffles >= 3) return false;
+        if (stock != 1 && settings.SecondChance && classicBudget.BonusRequests < 2)
+        {
+            if (!secondChance && hudReader.Read(screen.Image, GameMode.Classic, token) is { Remaining: > 0, Matches: 0 })
+            {
+                desktop.Click(window, ClassicScreen.ShuffleButton(state.Hud.Board));
+                screen = WaitForClassicScreen(text, ClassicScreen.IsSecondChance) ?? screen;
+            }
+            if (ClassicScreen.IsSecondChance(screen) && ClassicScreen.DialogButton(screen, accept: true) is { } accept)
+            {
+                classicBudget.BonusRequests++;
+                desktop.Click(window, GameScreen.Center(accept));
+                Console.Error.WriteLine("Requested the game's second-chance shuffle.");
+                if (WaitForClassicScreen(text, frame => !ClassicScreen.IsSecondChance(frame)
+                    && ClassicScreen.ShuffleStock(frame.Image, boardArea) == 1) is not { } awarded) return false;
+                screen = awarded;
+                stock = 1;
+            }
+        }
+        if (stock != 1 || hudReader.Read(screen.Image, GameMode.Classic, token) is not { Remaining: > 0, Matches: 0 } before)
+            return false;
+
+        desktop.Click(window, ClassicScreen.ShuffleButton(before.Board));
+        if (WaitForClassicScreen(text, frame => ClassicScreen.ShuffleConfirm(frame) is not null) is not { } confirm
+            || ClassicScreen.ShuffleConfirm(confirm) is not { } button) return false;
+        desktop.Click(window, GameScreen.Center(button));
+        WaitMs(1100);
+        var shuffled = WaitForClassicScreen(text, frame => ClassicScreen.ShuffleStock(frame.Image, before.Board) == 0
+            && hudReader.Read(frame.Image, GameMode.Classic, token) is { Matches: > 0 } after
+            && after.Remaining == before.Remaining);
+        if (shuffled is null) return false;
+
+        Shuffles++;
+        classicBudget.Shuffles++;
+        var image = WaitForSettledBoard(shuffled.Image, before.Board);
+        var hud = hudReader.Read(image, GameMode.Classic, token) ?? before;
+        rejectedPairs.Clear();
+        knownSlots.Clear();
+        exhaustedBoards.Clear();
+        slotScale = consecutiveSkips = rereads = 0;
+        state = ReadBoard(image, hud, recovery: true);
+        history.Clear();
+        history.Push(new Branch(state.Hud, state.Moves, state.Board.TileWidth)
+        {
+            StateKey = currentStateKey,
+            BoardArea = state.Hud.Board
+        });
+        Console.Error.WriteLine($"Verified classic shuffle #{classicBudget.Shuffles}, with {hud.Remaining} tiles still on the board.");
+        return true;
+    }
+
+    private GameScreen ReadScreen(GameTextReader text)
+    {
+        using var frame = desktop.Capture(window);
+        return GameScreen.Read(text, new PixelImage(frame), token);
+    }
+
+    private GameScreen? WaitForClassicScreen(GameTextReader text, Func<GameScreen, bool> expected)
+    {
+        var timer = System.Diagnostics.Stopwatch.StartNew();
+        do
+        {
+            GameScreen screen = ReadScreen(text);
+            if (expected(screen)) return screen;
+            WaitMs(250);
+        }
+        while (timer.Elapsed < TimeSpan.FromSeconds(settings.TimeoutSeconds));
+        return null;
+    }
+
+    internal static int ClassicUndoDepth(IEnumerable<Branch> history)
+    {
+        int depth = 0, fallback = 0;
+        foreach (Branch branch in history.Skip(1))
+        {
+            depth++;
+            if (depth > 20 || branch.Last is null || branch.Before is null) break;
+            if (branch.HasAlternative()) return depth;
+            if (fallback == 0 && branch.Next() is not null) fallback = depth;
+        }
+        return fallback;
     }
 
     private bool CommitConfirmedMove(Move move, Hud live, Hud next, PixelImage after,
@@ -383,6 +710,23 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
         applied++;
         rereads = 0;
         consecutiveSkips = 0;
+        if (pendingCheckpointIndex == checkpointIndex)
+            checkpointIndex++;
+        pendingCheckpointIndex = -1;
+        if (boardTracker is not null)
+        {
+            if (activeOfflinePlan is not null && offlinePlanStep < activeOfflinePlan.Steps.Length
+                && boardTracker.TryResolveMoveIds(move, state.Board, state.Hud.Board, out int ma, out int mb))
+            {
+                var (pa, pb) = activeOfflinePlan.Steps[offlinePlanStep];
+                if ((ma == pa && mb == pb) || (ma == pb && mb == pa))
+                    offlinePlanStep++;
+                else
+                    activeOfflinePlan = null;
+            }
+            boardTracker.RecordConfirmedMove(move, state.Board, state.Hud.Board);
+            blockedOfflineRootPairs.Clear();
+        }
         if (live.Mode == GameMode.ScoreAttack)
         {
             var suit = MovePlanner.ClassifySuit(move.First);
@@ -423,7 +767,14 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
             state = ReadBoard(zoomedImage, hudReader.Read(zoomedImage, next.Mode, token, state.Hud) ?? state.Hud);
             Console.Error.WriteLine($"Board scale {state.Board.TileWidth}px.");
         }
-        bool deadEnd = state.Moves.Length == 0 || state.Board.TileWidth < branch.TileWidth * .58;
+        bool shrunk = branch.TileWidth > 0 && state.Board.TileWidth < branch.TileWidth * .58;
+        // A result card can be mistaken for a small board while the old HUD is still visible underneath.
+        if (shrunk && hudReader.IsWin(state.Image, next.Mode, token))
+        {
+            Console.Error.WriteLine($"Game completed after {applied} verified moves.");
+            return true;
+        }
+        bool deadEnd = state.Moves.Length == 0 || shrunk;
         if (deadEnd && ConfirmedDeadEnd(state.Image))
             state = state with { Moves = [] };
         bool scaleZoomed = !deadEnd && state.Board.TileWidth > 0
@@ -433,11 +784,23 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
         bool exhausted = !deadEnd && WasBoardExhausted(childCanonical, childHash, state);
         history.Push(new Branch(state.Hud, exhausted ? [] : state.Moves, state.Board.TileWidth)
         {
+            StateKey = currentStateKey,
+            BoardArea = state.Hud.Board,
             Rescanned = exhausted,
             StateHash = childHash,
             HasCanonicalHash = childCanonical
         });
+        SaveSearchCheckpoint(history);
         return false;
+    }
+
+    private void SaveSearchCheckpoint(IEnumerable<Branch> branches)
+    {
+        var route = branches.Reverse()
+            .Where(branch => branch.Last is not null && branch.StateKey is { Length: > 0 })
+            .Select(branch => deadEndMemory.EdgeKeyFor(branch.StateKey!, branch.Last!,
+                branch.TileWidth, branch.BoardArea, branch.Hud.Mode));
+        deadEndMemory.SaveSearchRoute(route);
     }
 
     private Move? ReadHint(State state, out bool clicked)
@@ -445,9 +808,12 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
         clicked = false;
         using var original = desktop.Capture(window);
         var before = new PixelImage(original);
+        if (HudReader.LooksLikeNoMovesPanel(before)) return null;
         Rectangle board = state.Hud.Board;
+        int tileWidth = state.Board.TileWidth > 0 ? state.Board.TileWidth
+            : slotScale > 0 ? slotScale : board.Width * 42 / 1000;
         var button = new Point(board.Width * 36 / 1000, board.Bottom - board.Width * 354 / 1000);
-        if (!board.Contains(button)) return null;
+        if (!board.Contains(button) || tileWidth < 14) return null;
         // The classic bulb glyph is white on all four themed sidebars.
         int white = 0;
         for (int y = -board.Width / 76; y <= board.Width / 76; y += 2)
@@ -460,22 +826,43 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
         clicked = true;
         desktop.Click(window, button);
         desktop.MovePointer(window, Gutter(state.Hud));
-        for (int i = 0; i < 6; i++)
+        for (int i = 0; i < 10; i++)
         {
             using var active = WaitForFrame();
-            var spots = HintReader.Find(before, new PixelImage(active), board, state.Board.TileWidth);
+            var after = new PixelImage(active);
+            var spots = HintReader.Find(before, after, board, tileWidth);
+            // An earlier hint can still be lit when reopening a board. Its pulse can dim as well as brighten.
+            if (spots.Length != 2 && i >= 4)
+                spots = HintReader.Find(after, before, board, tileWidth);
             if (spots.Length != 2) continue;
-            Face a = FromHint(spots[0]), b = FromHint(spots[1]);
+            BoardView? boardWithKinds = state.Hud.Mode == GameMode.Classic ? null : state.Board;
+            Face? a = FromHint(spots[0], boardWithKinds), b = FromHint(spots[1], boardWithKinds);
+            if (a is null || b is null || a.Center == b.Center) continue;
             Console.Error.WriteLine("Verified two highlighted tiles from the in-game hint.");
-            return new Move(a, b, 0, false, 0);
+            bool special = a.Kind == FaceKind.Gold && b.Kind == FaceKind.Gold
+                || a.Lightning is not null && b.Lightning is not null;
+            return new Move(a, b, 0, special, 0);
         }
         ClearSelection(state);
         WaitMs(250);
         return null;
     }
 
-    private static Face FromHint(Rectangle bounds)
-        => new(bounds, FaceKind.Regular, true, [], 0);
+    private static bool CanReadHint(Hud hud)
+        => hud.Mode switch
+        {
+            GameMode.Classic => hud.Matches > 0,
+            GameMode.DailyClassic or GameMode.GoldenTiles or GameMode.MatchAttack or GameMode.LightningTiles => true,
+            _ => false
+        };
+
+    private static Face? FromHint(Rectangle bounds, BoardView? board)
+    {
+        if (board is null) return new Face(bounds, FaceKind.Regular, true, [], 0);
+        var center = GameScreen.Center(bounds);
+        return board.Faces.Where(face => face.Bounds.Contains(center) && bounds.Contains(face.Center))
+            .MinBy(face => Math.Abs(face.Center.X - center.X) + Math.Abs(face.Center.Y - center.Y));
+    }
 
     private State ReadLightningPreview(State state)
     {
@@ -753,11 +1140,154 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
         var board = boardReader.Read(image, hud.Board, settings.Theme, settings.Style, token, hud.ThemeSampleY, hud.Counters, recovery, allowGold);
         if (lightningPreview.Length > 0)
             board = AddVisibleLightning(image, hud, board);
+        if (boardTracker is null && UsesOfflineDealModel(hud.Mode))
+            boardTracker = deadEndMemory.BoardModel.StartRun();
+        if (boardTracker is not null && boardTracker.ObserveBoard(board, hud.Board, hud.Mode))
+            modelDirty = true;
+        currentStateKey = deadEndMemory.ObserveState(board, hud.Board, hud.Mode);
         var moves = MovePlanner.Find(board, hud.Mode, token, hud.Counters, lightningPreview, recovery,
                 hud.Mode == GameMode.ScoreAttack ? lastScoreSuit : MovePlanner.SuitGroup.Unknown,
                 deadEndMemory, hud.Board)
             .Where(move => !WasRejected(image, move, board.TileWidth)).ToArray();
+        if (UsesSeededReplanning(hud.Mode))
+            moves = deadEndMemory.OrderAfterReopening(currentStateKey, moves, board, hud.Board, hud.Mode);
+        if (currentStateKey is not null)
+            moves = deadEndMemory.OrderRecordedRoutes(currentStateKey, moves, board, hud.Board, hud.Mode);
+        bool usedOfflinePlan = TryApplyOfflinePlan(ref moves, board, hud);
+        if (!usedOfflinePlan && currentStateKey is not null && checkpointIndex < deadEndMemory.SearchRouteCount
+            && deadEndMemory.FindCheckpointMove(checkpointIndex, currentStateKey, moves,
+                board, hud.Board, hud.Mode) is { } checkpointMove)
+        {
+            moves = [checkpointMove, .. moves.Where(move => !move.SameSlots(checkpointMove))];
+        }
+        else if (!usedOfflinePlan && checkpointIndex < deadEndMemory.SearchRouteCount)
+        {
+            // The saved path no longer matches this board. Let normal route memory
+            // choose the next branch instead of forcing a stale prefix.
+            checkpointIndex = deadEndMemory.SearchRouteCount;
+        }
+        if (currentStateKey is not null)
+            deadEndMemory.RecordCandidates(currentStateKey, moves, board, hud.Board, hud.Mode);
+        if ((recovery || deadEndMemory.HasRecords)
+            && hud.Mode is (GameMode.Classic or GameMode.DailyClassic) && moves.Length > 0)
+        {
+            string top = string.Join(" | ", moves.Take(5).Select(move =>
+                $"{DescribeMove(move)} score={move.Opens} uncertain={move.Uncertain}"));
+            Console.Error.WriteLine($"Retry candidate frontier: {top}");
+        }
         return new State(image, hud, board, moves);
+    }
+
+    private bool TryApplyOfflinePlan(ref Move[] moves, BoardView board, Hud hud)
+    {
+        if (boardTracker is null || moves.Length == 0) return false;
+        if (!deadEndMemory.BoardModel.HasTiles
+            || (deadEndMemory.EpisodeCount == 0 && deadEndMemory.BoardModel.DeadEndCount == 0))
+            return false;
+
+        var livePairs = boardTracker.MapLiveLegalPairs(moves, board, hud.Board);
+        if (livePairs.Count == 0) return false;
+
+        bool needSolve = activeOfflinePlan is null
+            || offlinePlanStep >= activeOfflinePlan.Steps.Length
+            || modelDirty;
+
+        if (!needSolve && activeOfflinePlan is not null)
+        {
+            var (pa, pb) = activeOfflinePlan.Steps[offlinePlanStep];
+            var key = pa < pb ? (pa, pb) : (pb, pa);
+            if (!livePairs.ContainsKey(key))
+            {
+                blockedOfflineRootPairs.Add(key);
+                needSolve = true;
+            }
+        }
+
+        if (needSolve && offlineResolves < 24 && livePairs.Count > 1)
+        {
+            int? matchRemaining = hud.Mode == GameMode.MatchAttack && hud.Target.HasValue
+                ? Math.Max(1, hud.Target.Value - hud.Progress.GetValueOrDefault())
+                : null;
+            int maxStates = offlineResolves == 0 ? 150_000 : 60_000;
+            int maxMs = offlineResolves == 0 ? 600 : 180;
+            activeOfflinePlan = OfflineDealSolver.Solve(
+                deadEndMemory.BoardModel,
+                boardTracker.BuildRemovedMask(),
+                hud.Mode,
+                livePairs.Keys.ToHashSet(),
+                blockedOfflineRootPairs,
+                matchRemaining,
+                token,
+                maxStates,
+                maxMs);
+            offlineResolves++;
+            offlinePlanStep = 0;
+            modelDirty = false;
+            if (activeOfflinePlan is { } solved)
+            {
+                Console.Error.WriteLine($"[offline-plan] fullClear={solved.FullClear} unlocked={solved.UnlockedAllDeadEnds} "
+                    + $"mustClear={solved.ClearedMustClearCount}/{solved.TotalMustClearCount} steps={solved.Steps.Length} "
+                    + $"states={solved.StatesExplored} ms={solved.ElapsedMs}");
+            }
+        }
+
+        if (activeOfflinePlan is not null && offlinePlanStep < activeOfflinePlan.Steps.Length)
+        {
+            var (pa, pb) = activeOfflinePlan.Steps[offlinePlanStep];
+            var key = pa < pb ? (pa, pb) : (pb, pa);
+            if (livePairs.TryGetValue(key, out Move? plannedMove))
+            {
+                moves = [plannedMove, .. moves.Where(m => !m.SameSlots(plannedMove))];
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool UsesOfflineDealModel(GameMode mode)
+        => mode is GameMode.DailyClassic or GameMode.GoldenTiles or GameMode.LightningTiles
+            or GameMode.MatchAttack or GameMode.ScoreAttack;
+
+    private void RecordPendingOutcome(bool confirmed)
+    {
+        if (pendingStateKey is null || pendingMove is null) return;
+        if (pendingTileWidth > 0)
+            deadEndMemory.RecordMoveOutcome(pendingStateKey, pendingMove,
+                new BoardView(Theme.Auto, [], pendingTileWidth), pendingBoardArea,
+                confirmed, pendingMode);
+        pendingStateKey = null;
+        pendingMove = null;
+        pendingTileWidth = 0;
+        pendingBoardArea = default;
+        pendingCheckpointIndex = -1;
+    }
+
+    internal static bool ShouldContinueWarning(GameMode mode, bool looksLikeNoMovesPanel, bool confirmedDeadEnd)
+        => mode == GameMode.LightningTiles && looksLikeNoMovesPanel && !confirmedDeadEnd;
+
+    private bool IsDeadEndOrNonLightningNoMoves(PixelImage image, GameMode mode)
+        => ConfirmedDeadEnd(image)
+            || (mode != GameMode.LightningTiles && HudReader.LooksLikeNoMovesPanel(image));
+
+    private bool TryContinueWarning(ref State state, Branch branch, PixelImage image)
+    {
+        if (state.Hud.Mode != GameMode.LightningTiles || ConfirmedDeadEnd(image)) return false;
+        GameScreen screen = GameScreen.Read(new GameTextReader(), image, token);
+        Point resume = screen.ContinueGame() is { } button
+            ? GameScreen.Center(button)
+            : new Point(image.Width * 38 / 100, image.Height * 62 / 100);
+        desktop.Click(window, resume);
+        WaitMs(600);
+        using var frame = desktop.Capture(window);
+        var resumed = new PixelImage(frame);
+        Hud? hud = hudReader.Read(resumed, state.Hud.Mode, token, state.Hud);
+        if (hud is null) return false;
+        state = ReadBoard(resumed, hud, recovery: true);
+        branch.Refresh(state.Moves);
+        rereads = consecutiveSkips = 0;
+        Console.Error.WriteLine("Continued after the lightning warning and replanned the board.");
+        return true;
     }
 
     private bool WasRejected(PixelImage image, Move move, int tileWidth)
@@ -811,6 +1341,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
         foreach (Face preview in lightningPreview)
         {
             if (preview.Lightning is not { } bolt) continue;
+            if (!LightningReader.LooksLikeLightningFace(image, preview.Bounds)) continue;
             var current = hud.Counters.FirstOrDefault(counter =>
                 LightningReader.HueDistance(counter.Hue, bolt.Hue) <= 20);
             if (current is null || faces.Any(face => face.Bounds.Contains(preview.Center))) continue;
@@ -896,6 +1427,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                 reliable++;
             }
             int depth = Math.Min(remaining, reliable);
+            if (deadState.Hud.Mode == GameMode.Classic) depth = Math.Min(depth, UndoTray.VisiblePage);
             int batch = 1;
             Point clickAt = newest.Value;
             bool sought = false;
@@ -1062,42 +1594,17 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
 
     private int ScrollTowardOlder(PixelImage collapsed, ref PixelImage view, ref int[] tops, Rectangle board, int depth)
     {
-        int scrolled = 0;
-        int direction = -1;
-        bool flipped = false;
-        int budget = Math.Min(24, Math.Max(0, depth - tops.Length));
-        for (int i = 0; i < budget; i++)
-        {
-            CheckStop();
-            if (tops.Length == 0 || scrolled + tops.Length >= depth) break;
-            Point anchor = UndoTray.WheelAnchor(board, tops[0]);
-            if (!UndoTray.FaceUnder(view, board, anchor))
-            {
-                anchor = UndoTray.SlotCenter(board, tops[0]);
-                if (!UndoTray.FaceUnder(view, board, anchor)) break;
-            }
-            desktop.ScrollWheel(window, anchor, direction);
-            WaitMs(150);
-            using var shot = desktop.Capture(window);
-            var next = new PixelImage(shot);
-            if (UndoTray.BoardShifted(view, next, board))
-            {
-                desktop.ScrollWheel(window, anchor, -direction);
-                WaitMs(150);
-                break;
-            }
-            if (!UndoTray.ListMoved(view, next, board, tops))
-            {
-                if (flipped) break;
-                flipped = true;
-                direction = -direction;
-                continue;
-            }
-            scrolled++;
-            view = next;
-            tops = UndoTray.RowTops(collapsed, view, board);
-        }
-        return scrolled;
+        // Scrolling the undo tray uses a mouse wheel event. Microsoft Mahjong can
+        // route that event to the playfield and zoom the board, which invalidates
+        // tile coordinates and the persisted search state. Leave deep undo to the
+        // outer retry/restart path instead of ever sending a board wheel event.
+        _ = collapsed;
+        _ = view;
+        _ = tops;
+        _ = board;
+        _ = depth;
+        Console.Error.WriteLine("Skipping deep undo because automatic board zoom is disabled.");
+        return 0;
     }
 
     private readonly record struct UndoSelection(Point Point, int Pairs);
@@ -1174,7 +1681,11 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
         undoRescues++;
         consecutiveSkips = 0;
         history.Clear();
-        history.Push(new Branch(live.Hud, live.Moves, live.Board.TileWidth));
+        history.Push(new Branch(live.Hud, live.Moves, live.Board.TileWidth)
+        {
+            StateKey = currentStateKey,
+            BoardArea = live.Hud.Board
+        });
         state = live;
         Console.Error.WriteLine($"Undo was not verified. Continuing with {live.Moves.Length} pairs still on the board.");
         return true;
@@ -1259,6 +1770,8 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                 : boardReader.Read(image, state.Hud.Board, settings.Theme, settings.Style, token,
                     state.Hud.ThemeSampleY, state.Hud.Counters, allowGold: allowGold);
             deadEndMemory.RecordDeadEnd(deadBoard, state.Hud.Board, state.Hud.Mode);
+            boardTracker?.MarkDeadEnd(deadBoard, state.Hud.Board);
+            deadEndMemory.Save();
         }
         catch (GameWindowFocusException)
         {
@@ -1266,21 +1779,121 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
         }
     }
 
+    internal void RecordTimeoutDeadEnd()
+    {
+        try
+        {
+            using var frame = desktop.Capture(window);
+            var image = new PixelImage(frame);
+            if (hudReader.Read(image, settings.Mode, CancellationToken.None) is not { } hud) return;
+            BoardView visible = boardReader.Read(image, hud.Board, settings.Theme, settings.Style,
+                CancellationToken.None, hud.ThemeSampleY, hud.Counters,
+                recovery: true, allowGold: hud.Mode == GameMode.GoldenTiles);
+            deadEndMemory.RecordDeadEnd(visible, hud.Board, hud.Mode);
+            boardTracker?.MarkDeadEnd(visible, hud.Board);
+            var pivots = RecordFailedFrontier(deadEndMemory, history);
+            deadEndMemory.Save();
+            Console.Error.WriteLine($"Recorded timeout dead-end frontier with {pivots.Count} ancestor alternative(s).");
+        }
+        catch (Exception ex) when (ex is GameWindowFocusException or InvalidOperationException)
+        {
+            Console.Error.WriteLine($"Could not record timeout dead-end frontier: {ex.Message}");
+        }
+    }
+
     private int RestartInsteadOfUndo(State state, string reason)
     {
         RememberVisibleDeadEnd(state);
+        if (UsesSeededReplanning(state.Hud.Mode))
+        {
+            // Persist the nearest branch with an untried alternative so the next process
+            // resumes the search frontier instead of replaying the same prefix.
+            var pivots = RecordFailedFrontier(deadEndMemory, history);
+            if (pivots.Count > 0)
+                Console.Error.WriteLine($"Will try {pivots.Count} ancestor alternative(s) after reopening. Nearest: {DescribeMove(pivots[0])}.");
+        }
         Console.Error.WriteLine($"Recorded {deadEndMemory.LastPairedTileCount} paired + {deadEndMemory.LastRelatedTileCount} related tiles before restarting.");
         return GiveUp(reason);
+    }
+
+    internal static Move? RecordNearestFailedChoice(DeadEndMemory memory, IEnumerable<Branch> history)
+    {
+        return RecordFailedFrontier(memory, history, 1).FirstOrDefault();
+    }
+
+    internal static IReadOnlyList<Move> RecordFailedFrontier(DeadEndMemory memory,
+        IEnumerable<Branch> history, int maxChoices = 4)
+    {
+        var stack = history as Branch[] ?? history.ToArray();
+        if (stack.Length == 0) return [];
+        memory.MarkStateExhausted(stack[0].StateKey);
+
+        var recordedChoices = new List<Move>(maxChoices);
+        int pivotIndex = -1;
+        bool propagatingExhausted = true;
+
+        for (int i = 1; i < stack.Length; i++)
+        {
+            Branch branch = stack[i];
+            if (branch.Last is not { Special: false } last) continue;
+
+            bool hasSharedAlt = branch.HasAlternative();
+            bool hasAnyUntried = branch.HasUntriedReliable(memory);
+
+            if (propagatingExhausted || hasSharedAlt)
+            {
+                bool wasRecorded = branch.StateKey is { Length: > 0 } stateKey
+                    ? memory.RecordFailedChoice(stateKey, last,
+                        new BoardView(Theme.Auto, [], branch.TileWidth), branch.BoardArea, branch.Hud.Mode)
+                    : memory.RecordFailedChoice(last);
+                if (wasRecorded) recordedChoices.Add(last);
+            }
+
+            // Re-check whether this branch still has any untried reliable candidate after
+            // marking branch.Last as failed. If not, the entire subtree under this branch
+            // is exhausted, so keep propagating upward past maxChoices.
+            bool stillHasUntried = branch.HasUntriedReliable(memory);
+            if (!stillHasUntried)
+            {
+                memory.MarkStateExhausted(branch.StateKey);
+                continue;
+            }
+
+            if (pivotIndex < 0) pivotIndex = i;
+            propagatingExhausted = false;
+            if (recordedChoices.Count >= maxChoices) break;
+        }
+
+        // Save searchRoute ONLY strictly before the nearest non-exhausted pivot so the
+        // next retry replays up to the pivot and immediately takes an untried sibling
+        // instead of replaying the dead tail.
+        if (pivotIndex >= 0)
+        {
+            var prefix = new List<string>();
+            for (int i = stack.Length - 1; i > pivotIndex; i--)
+            {
+                Branch b = stack[i];
+                if (b.Last is not null && b.StateKey is { Length: > 0 } && b.TileWidth > 0)
+                    prefix.Add(memory.EdgeKeyFor(b.StateKey, b.Last, b.TileWidth, b.BoardArea, b.Hud.Mode));
+            }
+            memory.SaveSearchRoute(prefix);
+        }
+
+        return recordedChoices;
     }
 
     private bool ConfirmedDeadEnd(PixelImage image)
         => HudReader.IsDeadEndPopup(image, hudReader.ReadNoMovesDialog(image, token));
 
+    private static bool UsesSeededReplanning(GameMode mode)
+        => mode is GameMode.Classic or GameMode.DailyClassic or GameMode.GoldenTiles
+            or GameMode.LightningTiles or GameMode.MatchAttack or GameMode.ScoreAttack;
+
     private static string DescribeMove(Move move)
         => $"{MovePlanner.DescribeFace(move.First)} ({move.A.X},{move.A.Y}) + {MovePlanner.DescribeFace(move.Second)} ({move.B.X},{move.B.Y})";
 
     // The solver may miss a pair. That is not a dead end unless the game shows 「没有更多的匹配」.
-    private int HoldForReview(State state, string reason)
+    private int HoldForReview(State state, string reason, Stack<Branch>? history = null)
     {
         try
         {
@@ -1291,7 +1904,18 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                 Console.Error.WriteLine("The game reported no more matches.");
                 return RestartInsteadOfUndo(state, "The game reported no more matches.");
             }
+            // A missing or unreadable dead-end dialog still means the current search
+            // attempt cannot proceed. Preserve the explored prefix and its nearest
+            // untried sibling so a retry does not replay the same route forever.
+            if (history is not null && applied > 0 && UsesSeededReplanning(state.Hud.Mode))
+            {
+                RememberVisibleDeadEnd(state);
+                var pivots = RecordFailedFrontier(deadEndMemory, history);
+                if (pivots.Count > 0)
+                    Console.Error.WriteLine($"Recorded an unverified dead-end frontier with {pivots.Count} ancestor alternative(s). Nearest: {DescribeMove(pivots[0])}.");
+            }
             string path = SaveUnresolved(image, state, reason);
+            NeedsRetry = applied > 0;
             return Stop($"Could not confirm a dead end from the game dialog. Saved {path} for review.");
         }
         catch (GameWindowFocusException)
@@ -1302,9 +1926,9 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
 
     private string SaveUnresolved(PixelImage image, State state, string reason)
     {
-        string directory = Path.Combine(Path.GetTempPath(), "mahjong-sweep", "unresolved");
+        string directory = unresolvedDirectory ?? Path.Combine(Path.GetTempPath(), "mahjong-sweep", "unresolved");
         Directory.CreateDirectory(directory);
-        string stem = Path.Combine(directory, $"unresolved-{DateTime.Now:yyyyMMdd-HHmmss}");
+        string stem = Path.Combine(directory, $"unresolved-{DateTime.Now:yyyyMMdd-HHmmss-fff}");
         string png = stem + ".png";
         using (var bitmap = desktop.Capture(window))
             bitmap.Save(png, ImageFormat.Png);
@@ -1373,6 +1997,13 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
 
     private sealed record State(PixelImage Image, Hud Hud, BoardView Board, Move[] Moves);
 
+    internal sealed class ClassicBudget(int backtracks)
+    {
+        public int BacktracksLeft { get; set; } = backtracks;
+        public int Shuffles { get; set; }
+        public int BonusRequests { get; set; }
+    }
+
     internal sealed class Branch(Hud hud, Move[] moves, int tileWidth)
     {
         private Move[] candidates = moves;
@@ -1380,6 +2011,8 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
 
         public Hud Hud { get; } = hud;
         public int TileWidth { get; } = tileWidth;
+        public string? StateKey { get; set; }
+        public Rectangle BoardArea { get; set; }
         public (Rgb[] First, Rgb[] Second)? Before { get; set; }
         public Move? Last { get; set; }
         public bool HintUsed { get; set; }
@@ -1387,8 +2020,15 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
         public ulong StateHash { get; init; }
         public bool HasCanonicalHash { get; init; } = true;
 
-        public Move? Next()
-            => candidates.FirstOrDefault(move => !tried.Any(prior => SamePair(prior, move)));
+        public Move? Next(bool allowUncertain = true)
+            => candidates.FirstOrDefault(move => !tried.Any(move.SameSlots)
+                && (allowUncertain || !move.Uncertain));
+
+        public bool HasReliableNext()
+            => Next(allowUncertain: false) is not null;
+
+        public bool HasUncertainNext()
+            => candidates.Any(move => move.Uncertain && !tried.Any(move.SameSlots));
 
         public void RecordAttempt(Move move)
         {
@@ -1397,6 +2037,20 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
         }
 
         public void Refresh(Move[] refreshed) => candidates = refreshed;
+
+        public bool HasAlternative() => Last is { } previous && candidates.Any(move =>
+            previous.SharesSlot(move) && !tried.Any(move.SameSlots));
+
+        public bool HasUntriedReliable(DeadEndMemory memory) => candidates.Any(move =>
+            !move.Uncertain
+            && !tried.Any(move.SameSlots)
+            && !memory.IsFailedChoice(StateKey, move, TileWidth, BoardArea, Hud.Mode));
+
+        public void PreferAlternative()
+        {
+            if (Last is { } previous)
+                candidates = candidates.OrderByDescending(previous.SharesSlot).ToArray();
+        }
 
         public void ResetForReplan(Move[] refreshed)
         {
@@ -1408,14 +2062,5 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
             }
         }
 
-        private static bool SamePair(Move a, Move b)
-            => Near(a.First, b.First) && Near(a.Second, b.Second)
-                || Near(a.First, b.Second) && Near(a.Second, b.First);
-
-        private static bool Near(Face a, Face b)
-        {
-            int tolerance = Math.Max(10, Math.Min(a.Bounds.Width, b.Bounds.Width) / 3);
-            return Math.Abs(a.Center.X - b.Center.X) <= tolerance && Math.Abs(a.Center.Y - b.Center.Y) <= tolerance;
-        }
     }
 }

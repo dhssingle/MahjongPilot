@@ -79,7 +79,13 @@ internal static class DailyCommand
                 : $"Daily challenges for {today:yyyy-MM}. F8 pauses or resumes, Esc stops.");
             messages.Flush();
             using var control = new RunControl(messages, token);
-            var navigationTool = new GameNavigator(desktop, handle, text, navigation, token, control, settings.Activate);
+            string routeMemory = Path.Combine(
+                Path.GetDirectoryName(outputDirectory) ?? outputDirectory,
+                "daily-route-memory");
+            DeadEndMemory.CleanupRouteMemory(routeMemory, TimeSpan.FromDays(30),
+                maxFiles: 256, logger: messages.WriteLine);
+            var navigationTool = new GameNavigator(desktop, handle, text, navigation, token, control, settings.Activate,
+                Path.Combine(outputDirectory, "unresolved"), routeMemory);
             GameScreen screenAtStart = navigationTool.WaitFor(
                 screen => screen.DailyEntry() is not null || HasDailyTabs(screen, today)
                     || screen.ResultDismiss() is not null || screen.StartChallenge() is not null
@@ -198,7 +204,8 @@ internal static class DailyCommand
                     }
                     messages.WriteLine($"Playing {date:yyyy-MM-dd} {mode} {difficulty}.");
                     messages.Flush();
-                    var (code, moves, reason) = nav.Play(mode, playSettings);
+                    var (code, moves, reason) = nav.Play(mode, playSettings,
+                        $"{date:yyyy-MM-dd}-{mode}-{difficulty}");
                     if (code == 0)
                     {
                         nav.DismissUntil(screen => HasDailyTabs(screen, today), "returning from the challenge", allowLeave: false);
@@ -223,6 +230,8 @@ internal static class DailyCommand
                             messages.Flush();
                             continue;
                         }
+                        nav.ForgetRouteMemory(mode,
+                            $"{date:yyyy-MM-dd}-{mode}-{difficulty}");
                         results.Add(new(date, mode, difficulty, "completed", moves));
                         recorded = true;
                         WriteReport("running", null);

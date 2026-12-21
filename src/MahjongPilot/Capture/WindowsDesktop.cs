@@ -12,6 +12,9 @@ internal sealed record WindowPosition(nint Handle, Rectangle Client, uint Dpi);
 internal sealed class GameWindowFocusException()
     : InvalidOperationException("The game window lost focus or was minimized.");
 
+internal sealed class GameInputBusyException()
+    : InvalidOperationException("Release the mouse button and keyboard modifiers before input.");
+
 internal sealed class HudNotFoundException()
     : InvalidOperationException("Could not confirm the game HUD. Open a board and close menus or dialogs.");
 
@@ -205,7 +208,7 @@ internal sealed class WindowsDesktop
             throw new InvalidOperationException("The intended input point is outside the unobstructed game window.");
 
         if (KeyIsDown(0x01) || KeyIsDown(0x10) || KeyIsDown(0x11) || KeyIsDown(0x12))
-            throw new InvalidOperationException("Release the mouse button and keyboard modifiers before input.");
+            throw new GameInputBusyException();
         for (int attempt = 0; attempt < 3; attempt++)
         {
             if (!Native.SetCursorPos(screen.X, screen.Y))

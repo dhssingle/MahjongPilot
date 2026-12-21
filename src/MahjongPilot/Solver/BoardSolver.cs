@@ -53,7 +53,8 @@ internal static class BoardSolver
         MovePlanner.SuitGroup activeSuit = MovePlanner.SuitGroup.Unknown,
         DeadEndMemory? deadEnds = null, Rectangle boardArea = default,
         MovePlanner.PairSimilarityCache? similarityCache = null,
-        MovePlanner.SuitGroup[]? precomputedSuits = null)
+        MovePlanner.SuitGroup[]? precomputedSuits = null,
+        bool recovery = false)
     {
         var bonuses = new Dictionary<(Point, Point), int>();
         if (board.TileWidth == 0 || board.Faces.Length < 4 || candidates.Count <= 1) return bonuses;
@@ -187,19 +188,28 @@ internal static class BoardSolver
 
         // Identify candidate moves that have high visual confidence to simulate.
         var evalMoves = new List<(Move Move, int A, int B)>();
+        int evalLimit = mode == GameMode.LightningTiles ? 48 : 32;
         foreach (Move m in candidates)
         {
-            if (m.Distance > .18 && !m.Special) continue;
+            if (m.Distance > .45 && !m.Special) continue;
             if (!indexByFace.TryGetValue(m.First, out int a) || !indexByFace.TryGetValue(m.Second, out int b)) continue;
             evalMoves.Add((m, a, b));
-            if (evalMoves.Count >= 16) break;
+            if (evalMoves.Count >= evalLimit) break;
         }
         if (evalMoves.Count <= 1) return bonuses;
 
         var sw = Stopwatch.StartNew();
         bool timedMode = mode is GameMode.MatchAttack or GameMode.ScoreAttack;
-        int maxStates = timedMode ? (n <= 60 ? 5000 : 2500) : (n <= 60 ? 8000 : MaxBudgetStates);
-        int maxMs = timedMode ? (n <= 60 ? 24 : 16) : (n <= 60 ? 60 : MaxBudgetMs);
+        int maxStates = recovery && mode is (GameMode.Classic or GameMode.DailyClassic)
+            ? (n <= 60 ? 24_000 : 12_000)
+            : mode == GameMode.LightningTiles
+            ? (n <= 60 ? 12_000 : 5_000)
+            : timedMode ? (n <= 60 ? 5000 : 2500) : (n <= 60 ? 8000 : MaxBudgetStates);
+        int maxMs = recovery && mode is (GameMode.Classic or GameMode.DailyClassic)
+            ? (n <= 60 ? 140 : 80)
+            : mode == GameMode.LightningTiles
+            ? (n <= 60 ? 90 : 45)
+            : timedMode ? (n <= 60 ? 24 : 16) : (n <= 60 ? 60 : MaxBudgetMs);
         int statesPerCandidate = Math.Max(60, maxStates / evalMoves.Count);
 
         // Single preallocated per-depth scratch buffer for top-K moves (zero per-node heap allocations).
@@ -230,7 +240,7 @@ internal static class BoardSolver
                 var otherMoves = new List<(Move Move, int A, int B)>();
                 foreach (Move m in candidates)
                 {
-                    if (m.Distance > .18 && !m.Special) continue;
+                    if (m.Distance > .45 && !m.Special) continue;
                     if (!indexByFace.TryGetValue(m.First, out int ia) || !indexByFace.TryGetValue(m.Second, out int ib)) continue;
                     bool hits = urgentMask.IsSet(ia) || urgentMask.IsSet(ib) || blockers.IsSet(ia) || blockers.IsSet(ib);
                     (hits ? touching : otherMoves).Add((m, ia, ib));
@@ -362,7 +372,7 @@ internal static class BoardSolver
 
             DfsClear(start, hash, 1, 2, suit0, streak0, pts0, hs0);
 
-            int hotspotBonus = Math.Min(4_500, bestHotspotCleared * 8);
+            int hotspotBonus = Math.Min(1_200, bestHotspotCleared * 4);
             int score = solvedAll ? 50_000
                 : scoreAttackMode ? bestChainPoints / 6 + maxMoves * 60 + bestMobility * 10 + hotspotBonus / 2
                 : maxMoves * 120 + bestMobility * 12 + hotspotBonus;

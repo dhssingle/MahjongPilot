@@ -32,6 +32,23 @@ internal sealed class GameScreen(PixelImage image, TextWord[][] lines, GameTextR
         ? new Rectangle(label.X, Math.Max(0, label.Y - label.Height), label.Width, label.Height * 2)
         : null;
 
+    public Rectangle? RetryChallenge()
+    {
+        Rectangle heading = Area(.08, .13, .72, .35);
+        Rectangle buttons = Area(.10, .68, .38, .80);
+        bool failed = Contains("挑战未完成", heading) || Contains("挑戰未完成", heading)
+            || Contains("挑战失败", heading) || Contains("挑戰失敗", heading)
+            || Contains("ChallengeFailed", heading) || Contains("ChallengeNotCompleted", heading);
+        if (!failed) return null;
+        if ((Locate("再试一次", buttons) ?? Locate("再試一次", buttons) ?? Locate("Try Again", buttons)) is { } retry)
+            return retry;
+
+        Rgb retryFill = Image[Image.Width * 15 / 100, Image.Height * 75 / 100];
+        Rgb homeFill = Image[Image.Width * 43 / 100, Image.Height * 75 / 100];
+        return retryFill.Red > 170 && retryFill.Red - retryFill.Blue > 105
+            && homeFill.Green > homeFill.Red + 35 && homeFill.Blue > homeFill.Red + 30 ? buttons : null;
+    }
+
     public Rectangle? ResultDismiss()
     {
         Rectangle levelHeading = Area(0.28, 0.16, 0.72, 0.38);
@@ -48,6 +65,7 @@ internal sealed class GameScreen(PixelImage image, TextWord[][] lines, GameTextR
             || Locate("挑战成功", area) is not null
             || Locate("挑战失败", area) is not null
             || Locate("你赢了", area) is not null
+            || Locate("你贏了", area) is not null
             || Locate("获得徽章", area) is not null
             || Locate("月度徽章", area) is not null
             || AwardedBadge(area)

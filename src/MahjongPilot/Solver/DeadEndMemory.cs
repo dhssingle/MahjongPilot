@@ -1,23 +1,636 @@
 using System.Drawing;
+using System.Globalization;
+using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
+using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using System.Text;
 using MahjongPilot.Recognition;
 
 namespace MahjongPilot.Solver;
 
 internal sealed class DeadEndMemory
 {
-    internal enum HotspotRole { TrappedPartner, StrandedFreePartner, CoverOrSideBlocker, RowChainBlocker, VerticalNeighbor }
+    private readonly string? persistencePath;
+    private readonly Action<string>? logger;
+    private readonly Func<int, Exception?>? persistenceFault;
+    private const int PersistenceAttempts = 4;
+    // Keep the original numeric values stable because persisted route memories
+    // serialize this enum as integers. New roles must be appended.
+    internal enum HotspotRole { TrappedPartner, StrandedFreePartner, CoverOrSideBlocker, RowChainBlocker, VerticalNeighbor, HeldSingleton }
 
-    internal sealed record Hotspot(double NormX, double NormY, FaceKind Kind, float[] Pattern, int Weight, HotspotRole Role, int Hits);
+    internal sealed record Hotspot(double NormX, double NormY, FaceKind Kind, float[] Pattern, int Weight, HotspotRole Role, int Hits, string? Name = null);
 
     internal sealed record FailedMove(double Ax, double Ay, double Bx, double By);
 
     private readonly List<Hotspot> hotspots = [];
     private readonly List<FailedMove> distractionMoves = [];
+    private readonly HashSet<string> failedChoices = [];
+    private readonly HashSet<string> searchFrontier = [];
+    private string[] searchRoute = [];
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        TypeInfoResolver = new DefaultJsonTypeInfoResolver()
+    };
+    private static readonly ConcurrentDictionary<string, object> PersistenceLocks = [];
+    private readonly HashSet<string> observedStates = [];
+    private readonly HashSet<string> failedEdges = [];
+    private readonly HashSet<string> confirmedEdges = [];
+    private readonly HashSet<string> exhaustedStates = [];
+    private readonly Dictionary<string, string[]> stateCandidates = [];
+    public KnownBoardModel BoardModel { get; } = new();
+
+    internal DeadEndMemory(string? persistencePath = null, Action<string>? logger = null,
+        Func<int, Exception?>? persistenceFault = null)
+    {
+        this.persistencePath = persistencePath;
+        this.logger = logger;
+        this.persistenceFault = persistenceFault;
+        LoadPersisted();
+    }
+
+    internal static DeadEndMemory Load(string? path, Action<string>? logger = null)
+        => new(path, logger);
 
     public int EpisodeCount { get; private set; }
     public int LastPairedTileCount { get; private set; }
     public int LastRelatedTileCount { get; private set; }
     public bool HasRecords => hotspots.Count > 0;
+    public bool HasBoardModel => BoardModel.HasTiles;
+    public int ObservedStateCount => observedStates.Count;
+    public int RecordedCandidateStateCount => stateCandidates.Count;
+    public int RecordedSearchCheckpointCount => searchFrontier.Count;
+    public int FailedEdgeCount => failedEdges.Count;
+    public int ConfirmedEdgeCount => confirmedEdges.Count;
+    public int ExhaustedStateCount => exhaustedStates.Count;
+    public int SearchRouteCount => searchRoute.Length;
+
+    internal void Save() => Persist();
+
+    internal void MarkStateExhausted(string? stateKey)
+    {
+        if (string.IsNullOrEmpty(stateKey)) return;
+        if (exhaustedStates.Add(stateKey)) Persist();
+    }
+
+    internal bool IsStateExhausted(string? stateKey)
+        => !string.IsNullOrEmpty(stateKey) && exhaustedStates.Contains(stateKey);
+
+    internal bool IsFailedChoice(string? stateKey, Move move, int tileWidth, Rectangle boardArea, GameMode mode)
+    {
+        if (!string.IsNullOrEmpty(stateKey) && tileWidth > 0
+            && failedChoices.Contains(EdgeKey(stateKey, move, tileWidth, boardArea, mode)))
+            return true;
+        return failedChoices.Contains(LegacyChoiceKey(move));
+    }
+
+    internal string ObserveState(BoardView board, Rectangle boardArea, GameMode mode)
+    {
+        string key = StateKey(board, boardArea, mode);
+        observedStates.Add(key);
+        Persist();
+        return key;
+    }
+
+    internal void RecordMoveOutcome(string? stateKey, Move move, BoardView board, Rectangle boardArea,
+        bool confirmed, GameMode mode)
+    {
+        if (string.IsNullOrEmpty(stateKey)) return;
+        string edge = EdgeKey(stateKey, move, board.TileWidth, boardArea, mode);
+        if (confirmed)
+        {
+            confirmedEdges.Add(edge);
+            failedEdges.Remove(edge);
+        }
+        else
+        {
+            failedEdges.Add(edge);
+            confirmedEdges.Remove(edge);
+        }
+        Persist();
+    }
+
+    internal Move[] OrderRecordedRoutes(string stateKey, Move[] moves, BoardView board,
+        Rectangle boardArea, GameMode mode)
+    {
+        if (moves.Length == 0) return moves;
+        Move[] fresh = moves
+            .Where(move => !failedEdges.Contains(EdgeKey(stateKey, move, board.TileWidth, boardArea, mode)))
+            .ToArray();
+        if (fresh.Length == 0) return [];
+        // Never boost old confirmedEdges ahead of untried moves: a move that merely
+        // vanished on screen can still be part of a dead-end path. Instead, push
+        // recorded failedChoices behind untried candidates while keeping planner order.
+        return fresh.AsEnumerable()
+            .OrderBy(move => failedChoices.Contains(EdgeKey(stateKey, move, board.TileWidth, boardArea, mode)))
+            .ThenBy(move => move.Uncertain)
+            .ToArray();
+    }
+
+    internal void RecordCandidates(string stateKey, Move[] moves, BoardView board,
+        Rectangle boardArea, GameMode mode)
+    {
+        if (string.IsNullOrEmpty(stateKey)) return;
+        stateCandidates[stateKey] = moves
+            .Select(move => EdgeKey(stateKey, move, board.TileWidth, boardArea, mode))
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+        Persist();
+    }
+
+    private sealed record Persisted(
+        string[] ObservedStates,
+        string[] FailedEdges,
+        string[] ConfirmedEdges,
+        Dictionary<string, string[]> StateCandidates,
+        string[] FailedChoices,
+        string[] SearchFrontier,
+        string[] SearchRoute,
+        Hotspot[]? Hotspots = null,
+        KnownBoardModel.Snapshot? BoardModel = null,
+        string[]? ExhaustedStates = null);
+
+    private void LoadPersisted()
+    {
+        if (persistencePath is null || !File.Exists(persistencePath)) return;
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            try
+            {
+                var saved = JsonSerializer.Deserialize<Persisted>(File.ReadAllText(persistencePath), JsonOptions);
+                if (saved is null) return;
+                MergePersisted(saved);
+                return;
+            }
+            catch (IOException) when (attempt < 2) { LogRetry("read", attempt + 1, null); Thread.Sleep(40 * (attempt + 1)); }
+            catch (UnauthorizedAccessException) when (attempt < 2) { LogRetry("read", attempt + 1, null); Thread.Sleep(40 * (attempt + 1)); }
+            catch (JsonException) { return; }
+            catch (IOException) { LogFailure("read", null); return; }
+            catch (UnauthorizedAccessException) { LogFailure("read", null); return; }
+        }
+    }
+
+    private void Persist()
+    {
+        if (persistencePath is null) return;
+        string fullPath = Path.GetFullPath(persistencePath);
+        object localLock = PersistenceLocks.GetOrAdd(fullPath, static _ => new object());
+        lock (localLock)
+        {
+            PersistLocked(fullPath);
+        }
+    }
+
+    private void PersistLocked(string fullPath)
+    {
+        using var mutex = new Mutex(false, PersistenceMutexName(fullPath));
+        bool acquired = false;
+        try
+        {
+            for (int lockAttempt = 0; lockAttempt < PersistenceAttempts && !acquired; lockAttempt++)
+            {
+                try
+                {
+                    acquired = mutex.WaitOne(TimeSpan.FromSeconds(5));
+                }
+                catch (AbandonedMutexException)
+                {
+                    acquired = true;
+                }
+                if (!acquired)
+                {
+                    LogRetry("lock", lockAttempt + 1, null);
+                    Thread.Sleep(50 * (1 << Math.Min(lockAttempt, 4)));
+                }
+            }
+            if (!acquired)
+            {
+                LogFailure("lock", null);
+                return;
+            }
+
+            for (int attempt = 0; attempt < PersistenceAttempts; attempt++)
+            {
+                string? temporary = null;
+                try
+                {
+                    if (persistenceFault?.Invoke(attempt) is { } injected) throw injected;
+                    MergeFromDisk(fullPath);
+
+                    string? directory = Path.GetDirectoryName(fullPath);
+                    if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
+                    temporary = fullPath + "." + Environment.ProcessId + "."
+                        + Guid.NewGuid().ToString("N") + ".tmp";
+                    var saved = new Persisted(observedStates.ToArray(), failedEdges.ToArray(),
+                        confirmedEdges.ToArray(), new Dictionary<string, string[]>(stateCandidates),
+                        failedChoices.ToArray(), searchFrontier.ToArray(), searchRoute,
+                        hotspots.ToArray(), BoardModel.HasTiles ? BoardModel.ToSnapshot() : null,
+                        exhaustedStates.ToArray());
+                    File.WriteAllText(temporary, JsonSerializer.Serialize(saved, JsonOptions));
+                    File.Move(temporary, fullPath, true);
+                    if (attempt > 0) Log($"write recovered after {attempt} retry attempt(s)");
+                    return;
+                }
+                catch (IOException) when (attempt + 1 < PersistenceAttempts)
+                {
+                    TryDeleteTemporary(temporary);
+                    LogRetry("write", attempt + 1, null);
+                    Thread.Sleep(50 * (1 << attempt));
+                }
+                catch (UnauthorizedAccessException) when (attempt + 1 < PersistenceAttempts)
+                {
+                    TryDeleteTemporary(temporary);
+                    LogRetry("write", attempt + 1, null);
+                    Thread.Sleep(50 * (1 << attempt));
+                }
+                catch (IOException)
+                {
+                    TryDeleteTemporary(temporary);
+                    LogFailure("write", null);
+                    return;
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    TryDeleteTemporary(temporary);
+                    LogFailure("write", null);
+                    return;
+                }
+                catch (JsonException)
+                {
+                    TryDeleteTemporary(temporary);
+                    LogFailure("serialize", null);
+                    return;
+                }
+                catch (Exception error) when (persistenceFault is not null)
+                {
+                    TryDeleteTemporary(temporary);
+                    if (attempt + 1 < PersistenceAttempts)
+                    {
+                        LogRetry("write", attempt + 1, error);
+                        Thread.Sleep(50 * (1 << attempt));
+                    }
+                    else
+                    {
+                        LogFailure("write", error);
+                        return;
+                    }
+                }
+            }
+        }
+        finally
+        {
+            if (acquired) mutex.ReleaseMutex();
+        }
+    }
+
+    private void MergeFromDisk(string fullPath)
+    {
+        if (!File.Exists(fullPath)) return;
+        try
+        {
+            var disk = JsonSerializer.Deserialize<Persisted>(File.ReadAllText(fullPath), JsonOptions);
+            if (disk is not null) MergePersisted(disk);
+        }
+        catch (JsonException error)
+        {
+            LogFailure("read", error);
+        }
+    }
+
+    private static void TryDeleteTemporary(string? path)
+    {
+        if (path is null) return;
+        try { if (File.Exists(path)) File.Delete(path); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+
+    private void LogRetry(string operation, int retry, Exception? error)
+        => Log($"{operation} retry {retry}/{PersistenceAttempts - 1}"
+            + (error is null ? "" : $" after {error.GetType().Name}"));
+
+    private void LogFailure(string operation, Exception? error)
+        => Log($"{operation} failed after {PersistenceAttempts} attempts"
+            + (error is null ? "" : $": {error.Message}"));
+
+    private void Log(string message)
+        => logger?.Invoke($"[{DateTime.Now:HH:mm:ss}] [route-memory] {message}"
+            + (persistencePath is null ? "" : $" ({persistencePath})"));
+
+    internal static int CleanupRouteMemory(string directory, TimeSpan staleAfter,
+        int maxFiles = 256, Action<string>? logger = null)
+    {
+        if (!Directory.Exists(directory)) return 0;
+        DateTime cutoff = DateTime.UtcNow - staleAfter;
+        int removed = 0;
+        var files = Directory.EnumerateFiles(directory, "*", SearchOption.TopDirectoryOnly)
+            .Where(path => path.EndsWith(".json", StringComparison.OrdinalIgnoreCase)
+                || path.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
+            .Select(path =>
+            {
+                try { return (Path: path, Time: File.GetLastWriteTimeUtc(path)); }
+                catch (IOException) { return (Path: path, Time: DateTime.MinValue); }
+                catch (UnauthorizedAccessException) { return (Path: path, Time: DateTime.MinValue); }
+            })
+            .ToList();
+
+        foreach (var file in files.Where(item => item.Path.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase)
+            || item.Time < cutoff))
+        {
+            if (TryDeleteRouteFile(file.Path)) removed++;
+        }
+
+        var json = files.Where(item => item.Path.EndsWith(".json", StringComparison.OrdinalIgnoreCase)
+                && File.Exists(item.Path) && item.Time >= cutoff)
+            .OrderByDescending(item => item.Time).ToArray();
+        foreach (var file in json.Skip(Math.Max(0, maxFiles)))
+        {
+            if (TryDeleteRouteFile(file.Path)) removed++;
+        }
+        if (removed > 0) logger?.Invoke($"[{DateTime.Now:HH:mm:ss}] [route-memory] removed {removed} stale file(s) from {directory}");
+        return removed;
+    }
+
+    internal static bool DeleteRouteMemoryFile(string path, Action<string>? logger = null)
+    {
+        string fullPath = Path.GetFullPath(path);
+        object localLock = PersistenceLocks.GetOrAdd(fullPath, static _ => new object());
+        lock (localLock)
+        {
+            using var mutex = new Mutex(false, PersistenceMutexName(fullPath));
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                bool acquired = false;
+                try
+                {
+                    try { acquired = mutex.WaitOne(TimeSpan.FromSeconds(2)); }
+                    catch (AbandonedMutexException) { acquired = true; }
+                    if (!acquired)
+                    {
+                        Thread.Sleep(50 * (attempt + 1));
+                        continue;
+                    }
+                    if (!File.Exists(fullPath)) return true;
+                    File.Delete(fullPath);
+                    return true;
+                }
+                catch (IOException error) when (attempt < 2)
+                {
+                    logger?.Invoke($"[{DateTime.Now:HH:mm:ss}] [route-memory] delete retry {attempt + 1}: {error.Message}");
+                    Thread.Sleep(50 * (attempt + 1));
+                }
+                catch (UnauthorizedAccessException error) when (attempt < 2)
+                {
+                    logger?.Invoke($"[{DateTime.Now:HH:mm:ss}] [route-memory] delete retry {attempt + 1}: {error.Message}");
+                    Thread.Sleep(50 * (attempt + 1));
+                }
+                catch (IOException error)
+                {
+                    logger?.Invoke($"[{DateTime.Now:HH:mm:ss}] [route-memory] delete failed: {error.Message}");
+                    return false;
+                }
+                catch (UnauthorizedAccessException error)
+                {
+                    logger?.Invoke($"[{DateTime.Now:HH:mm:ss}] [route-memory] delete failed: {error.Message}");
+                    return false;
+                }
+                finally
+                {
+                    if (acquired) mutex.ReleaseMutex();
+                }
+            }
+        }
+        return false;
+    }
+
+    private static bool TryDeleteRouteFile(string path)
+    {
+        try
+        {
+            File.Delete(path);
+            return true;
+        }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+    }
+
+    private void MergePersisted(Persisted saved)
+    {
+        observedStates.UnionWith(saved.ObservedStates ?? []);
+        failedEdges.UnionWith(saved.FailedEdges ?? []);
+        confirmedEdges.UnionWith(saved.ConfirmedEdges ?? []);
+        exhaustedStates.UnionWith(saved.ExhaustedStates ?? []);
+        BoardModel.MergeSnapshot(saved.BoardModel);
+        foreach (var pair in saved.StateCandidates ?? [])
+        {
+            if (!stateCandidates.TryGetValue(pair.Key, out string[]? existing))
+            {
+                stateCandidates[pair.Key] = pair.Value ?? [];
+                continue;
+            }
+            stateCandidates[pair.Key] = existing.Concat(pair.Value ?? [])
+                .Distinct(StringComparer.Ordinal).ToArray();
+        }
+        failedChoices.UnionWith(saved.FailedChoices ?? []);
+        searchFrontier.UnionWith(saved.SearchFrontier ?? []);
+        failedChoices.UnionWith(searchFrontier);
+        if ((saved.SearchRoute?.Length ?? 0) > searchRoute.Length)
+            searchRoute = saved.SearchRoute!;
+        foreach (Hotspot hotspot in saved.Hotspots ?? [])
+        {
+            int existing = hotspots.FindIndex(current => current.Role == hotspot.Role
+                && Near(current.NormX, current.NormY, hotspot.NormX, hotspot.NormY, .45));
+            if (existing >= 0)
+            {
+                Hotspot current = hotspots[existing];
+                hotspots[existing] = current with
+                {
+                    Weight = Math.Max(current.Weight, hotspot.Weight),
+                    Hits = Math.Max(current.Hits, hotspot.Hits),
+                    Pattern = current.Pattern.Length > 0 ? current.Pattern : hotspot.Pattern,
+                    Name = !string.IsNullOrEmpty(current.Name) ? current.Name : hotspot.Name
+                };
+            }
+            else if (hotspots.Count < 96)
+            {
+                hotspots.Add(hotspot);
+            }
+        }
+    }
+
+    private static string PersistenceMutexName(string path)
+    {
+        byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(path));
+        return "Local\\MahjongPilot.Route." + Convert.ToHexString(hash);
+    }
+
+    private static string StateKey(BoardView board, Rectangle boardArea, GameMode mode)
+    {
+        int tileWidth = Math.Max(16, board.TileWidth);
+        int tileHeight = Math.Max(22, (int)Math.Round(tileWidth * 1.35));
+        var faces = board.Faces
+            .Select(face =>
+            {
+                int x = (int)Math.Round((face.Center.X - boardArea.Left) * 2d / tileWidth,
+                    MidpointRounding.AwayFromZero);
+                int y = (int)Math.Round((face.Center.Y - boardArea.Top) * 2d / tileHeight,
+                    MidpointRounding.AwayFromZero);
+                string special = face.Lightning is { } counter
+                    ? counter.Hue.ToString(CultureInfo.InvariantCulture) + ":" + counter.MovesLeft.ToString(CultureInfo.InvariantCulture)
+                    : "";
+                string identity = FaceIdentity(face);
+                return $"{x},{y},{face.Kind},{(face.Available ? 1 : 0)},{identity},{special}";
+            })
+            .OrderBy(value => value, StringComparer.Ordinal);
+        return "v2|" + mode + "|" + string.Join(";", faces);
+    }
+
+    private static string FaceIdentity(Face face)
+    {
+        // Wildcard/special kinds (Green/Amber/Gold/Lightning) are already uniquely typed by
+        // Kind + Lightning in StateKey; omitting pixel hashes prevents frame noise from
+        // shattering identical board states into distinct StateKeys.
+        if (face.Kind != FaceKind.Regular) return "";
+        string name = face.NameScore >= .60f && face.Name is { Length: > 0 }
+            ? face.Name : "";
+        string rank = face.Rank?.ToString(CultureInfo.InvariantCulture) ?? "";
+        if (name.Length > 0 || rank.Length > 0)
+            return name + "," + rank + ",";
+        return ",," + PatternFingerprint(face.Pattern);
+    }
+
+    private static string PatternFingerprint(float[] pattern)
+    {
+        if (pattern.Length < 3) return "";
+        const int samples = 24;
+        int pixels = pattern.Length / 3;
+        ulong hash = 1469598103934665603UL;
+        for (int sample = 0; sample < samples; sample++)
+        {
+            int pixel = Math.Min(pixels - 1, (int)((long)sample * pixels / samples));
+            int offset = pixel * 3;
+            for (int channel = 0; channel < 3; channel++)
+            {
+                float value = Math.Clamp(pattern[offset + channel], -255f, 255f);
+                int bucket = (int)Math.Round(value / 48f, MidpointRounding.AwayFromZero);
+                hash ^= unchecked((byte)(bucket + 8));
+                hash *= 1099511628211UL;
+            }
+        }
+        return hash.ToString("X16", CultureInfo.InvariantCulture);
+    }
+
+    private static string EdgeKey(string stateKey, Move move, int tileWidth, Rectangle boardArea, GameMode mode)
+    {
+        int width = Math.Max(16, tileWidth);
+        int height = Math.Max(22, (int)Math.Round(width * 1.35));
+        string Slot(Face face)
+        {
+            int x = (int)Math.Round((face.Center.X - boardArea.Left) * 2d / width,
+                MidpointRounding.AwayFromZero);
+            int y = (int)Math.Round((face.Center.Y - boardArea.Top) * 2d / height,
+                MidpointRounding.AwayFromZero);
+            return $"{x},{y},{face.Kind}";
+        }
+        string first = Slot(move.First), second = Slot(move.Second);
+        if (string.CompareOrdinal(first, second) > 0) (first, second) = (second, first);
+        return stateKey + "|" + mode + "|" + first + "|" + second;
+    }
+
+    internal bool RecordFailedChoice(Move move)
+    {
+        string key = LegacyChoiceKey(move);
+        if (!failedChoices.Add(key)) return false;
+        searchFrontier.Add("legacy|" + key);
+        Persist();
+        return true;
+    }
+
+    internal void SaveSearchRoute(IEnumerable<string> edges)
+    {
+        string[] route = edges.Where(edge => !string.IsNullOrWhiteSpace(edge)).ToArray();
+        if (route.SequenceEqual(searchRoute, StringComparer.Ordinal)) return;
+        searchRoute = route;
+        Persist();
+    }
+
+    internal string EdgeKeyFor(string stateKey, Move move, int tileWidth,
+        Rectangle boardArea, GameMode mode)
+        => EdgeKey(stateKey, move, tileWidth, boardArea, mode);
+
+    internal Move? FindCheckpointMove(int index, string stateKey, Move[] moves,
+        BoardView board, Rectangle boardArea, GameMode mode)
+    {
+        if ((uint)index >= (uint)searchRoute.Length) return null;
+        string expected = searchRoute[index];
+        if (failedChoices.Contains(expected)) return null;
+        return moves.FirstOrDefault(move =>
+            EdgeKey(stateKey, move, board.TileWidth, boardArea, mode) == expected);
+    }
+
+    internal bool IsCheckpointMove(int index, string stateKey, Move move,
+        int tileWidth, Rectangle boardArea, GameMode mode)
+        => (uint)index < (uint)searchRoute.Length
+            && !failedChoices.Contains(searchRoute[index])
+            && EdgeKey(stateKey, move, tileWidth, boardArea, mode) == searchRoute[index];
+
+    internal Move[] OrderAfterReopening(Move[] moves)
+    {
+        if (failedChoices.Count == 0 || moves.Length < 2) return moves;
+        var repeated = moves.Where(move => failedChoices.Contains(LegacyChoiceKey(move))).ToHashSet();
+        if (repeated.Count == 0 || repeated.Count == moves.Length) return moves;
+        // Prefer a shared-slot replacement when visible, and still demote repeated
+        // dead-end choices behind other untried moves when no shared-slot twin exists.
+        var alternatives = moves.Where(move => !move.Special && move.Distance <= .18 && !repeated.Contains(move)
+            && repeated.Any(move.SharesSlot)).ToHashSet();
+        if (alternatives.Count == 0)
+            return moves.OrderByDescending(move => move.Special).ThenBy(repeated.Contains).ToArray();
+        return moves.OrderByDescending(move => move.Special).ThenByDescending(alternatives.Contains)
+            .ThenBy(repeated.Contains).ToArray();
+    }
+
+    internal bool RecordFailedChoice(string stateKey, Move move, BoardView board,
+        Rectangle boardArea, GameMode mode)
+    {
+        string edge = EdgeKey(stateKey, move, board.TileWidth, boardArea, mode);
+        if (!failedChoices.Add(edge)) return false;
+        searchFrontier.Add(edge);
+        Persist();
+        return true;
+    }
+
+    internal Move[] OrderAfterReopening(string? stateKey, Move[] moves, BoardView board,
+        Rectangle boardArea, GameMode mode)
+    {
+        if (string.IsNullOrEmpty(stateKey)) return OrderAfterReopening(moves);
+        if (moves.Length < 2) return moves;
+        var repeated = moves.Where(move => failedChoices.Contains(
+            EdgeKey(stateKey, move, board.TileWidth, boardArea, mode))
+            || failedChoices.Contains(LegacyChoiceKey(move))).ToHashSet();
+        if (repeated.Count == 0 || repeated.Count == moves.Length) return moves;
+        var alternatives = moves.Where(move => !move.Special
+            && !repeated.Contains(move) && repeated.Any(move.SharesSlot)).ToHashSet();
+        if (alternatives.Count == 0)
+            return moves.OrderByDescending(move => move.Special).ThenBy(repeated.Contains).ToArray();
+        return moves.OrderByDescending(move => move.Special).ThenByDescending(alternatives.Contains)
+            .ThenBy(repeated.Contains).ToArray();
+    }
+
+    private static string LegacyChoiceKey(Move move)
+    {
+        string FaceKey(Face face)
+        {
+            int scaleX = Math.Max(12, face.Bounds.Width / 2);
+            int scaleY = Math.Max(16, face.Bounds.Height / 2);
+            int x = (int)Math.Round(face.Center.X / (double)scaleX, MidpointRounding.AwayFromZero);
+            int y = (int)Math.Round(face.Center.Y / (double)scaleY, MidpointRounding.AwayFromZero);
+            return $"{x},{y},{face.Kind}";
+        }
+
+        string first = FaceKey(move.First), second = FaceKey(move.Second);
+        if (string.CompareOrdinal(first, second) > 0) (first, second) = (second, first);
+        return first + "|" + second;
+    }
 
     internal static (double X, double Y) Normalize(Point pt, Rectangle boardArea, int tileWidth)
     {
@@ -63,6 +676,7 @@ internal sealed class DeadEndMemory
             LastPairedTileCount = 0;
             LastRelatedTileCount = 0;
             RecordDistractions(recentUndoneMoves, boardArea, Math.Max(40, board.TileWidth));
+            Persist();
             return;
         }
 
@@ -167,11 +781,31 @@ internal sealed class DeadEndMemory
         LastRelatedTileCount = relatedFaces.Count;
         RecordDistractions(recentUndoneMoves, boardArea, w);
 
+        // A visible tile with no matching face on the dead-end board is a stranded
+        // singleton. Preserve its slot as a strong retry target so an earlier
+        // matching copy is not consumed before this tile can be unlocked.
+        foreach (Face face in faces)
+        {
+            if (!face.Available || face.Kind != FaceKind.Regular) continue;
+            bool hasAvailableMatch = faces.Any(other => !ReferenceEquals(other, face)
+                && other.Available && PairsMatch(face, other, mode));
+            if (!hasAvailableMatch)
+            {
+                // A regular singleton at a dead end is a semantic hold target.  The
+                // matching pair seen earlier must stay available until this slot is
+                // unlocked.  Recording only the coordinates loses that information
+                // when the next retry starts from the original deal.
+                UpsertHotspot(face, boardArea, w, 110, HotspotRole.HeldSingleton);
+                UpsertHotspot(face, boardArea, w, 82, HotspotRole.StrandedFreePartner);
+            }
+        }
+
         if (hotspots.Count > 96)
         {
             hotspots.Sort((a, b) => b.Weight.CompareTo(a.Weight));
             hotspots.RemoveRange(96, hotspots.Count - 96);
         }
+        Persist();
     }
 
     public int ScoreTile(Face tile, BoardView board, Rectangle boardArea)
@@ -195,6 +829,11 @@ internal sealed class DeadEndMemory
                         hitScore += 8;
                     bestDirect = Math.Max(bestDirect, hitScore);
                 }
+            }
+            else if (hs.Role == HotspotRole.StrandedFreePartner)
+            {
+                if (absDx <= 0.55 && dy <= 0.55)
+                    bestDirect = Math.Max(bestDirect, hs.Weight);
             }
             else if (hs.Role == HotspotRole.TrappedPartner)
             {
@@ -227,6 +866,14 @@ internal sealed class DeadEndMemory
         bool bIsStranded = HasHotspotNear(bx, by, HotspotRole.StrandedFreePartner, 0.45);
         bool aIsTrapped = HasHotspotNear(ax, ay, HotspotRole.TrappedPartner, 0.55);
         bool bIsTrapped = HasHotspotNear(bx, by, HotspotRole.TrappedPartner, 0.55);
+
+        // Do not consume a matching pair for a singleton that was left at the
+        // dead end.  The pair is useful only after the singleton's slot has been
+        // exposed.  The location exception allows that eventual unlock move.
+        if (MatchesHeldSingleton(move.First) && MatchesHeldSingleton(move.Second)
+            && !HasHotspotNear(ax, ay, HotspotRole.HeldSingleton, 0.55)
+            && !HasHotspotNear(bx, by, HotspotRole.HeldSingleton, 0.55))
+            total -= 520;
 
         if ((aIsStranded && bIsTrapped) || (bIsStranded && aIsTrapped))
             total += 35;
@@ -269,6 +916,7 @@ internal sealed class DeadEndMemory
     private void UpsertHotspot(Face face, Rectangle boardArea, int tileWidth, int weight, HotspotRole role)
     {
         var (nx, ny) = Normalize(face.Center, boardArea, tileWidth);
+        string? name = face.NameScore >= .60f && face.Name is { Length: > 0 } ? face.Name : null;
         for (int i = 0; i < hotspots.Count; i++)
         {
             Hotspot existing = hotspots[i];
@@ -278,16 +926,30 @@ internal sealed class DeadEndMemory
                 {
                     Weight = Math.Min(85, Math.Max(existing.Weight, weight) + 8),
                     Hits = existing.Hits + 1,
-                    Pattern = existing.Pattern.Length > 0 ? existing.Pattern : face.Pattern
+                    Pattern = existing.Pattern.Length > 0 ? existing.Pattern : face.Pattern,
+                    Name = !string.IsNullOrEmpty(existing.Name) ? existing.Name : name
                 };
                 return;
             }
         }
-        hotspots.Add(new Hotspot(nx, ny, face.Kind, face.Pattern, weight, role, 1));
+        hotspots.Add(new Hotspot(nx, ny, face.Kind, face.Pattern, weight, role, 1, name));
     }
 
     private bool HasHotspotNear(double nx, double ny, HotspotRole role, double tol)
         => hotspots.Any(hs => hs.Role == role && Near(nx, ny, hs.NormX, hs.NormY, tol));
+
+    private bool MatchesHeldSingleton(Face tile)
+    {
+        if (tile.Kind != FaceKind.Regular) return false;
+        return hotspots.Any(hs =>
+        {
+            if (hs.Role != HotspotRole.HeldSingleton || hs.Kind != tile.Kind) return false;
+            if (!string.IsNullOrEmpty(tile.Name) && !string.IsNullOrEmpty(hs.Name))
+                return tile.Name.Equals(hs.Name, StringComparison.Ordinal);
+            return tile.Pattern.Length > 0 && hs.Pattern.Length > 0
+                && BoardReader.Compare(tile.Pattern, hs.Pattern) <= .20;
+        });
+    }
 
     private static bool Near(double ax, double ay, double bx, double by, double tol)
         => Math.Abs(ax - bx) <= tol && Math.Abs(ay - by) <= tol;

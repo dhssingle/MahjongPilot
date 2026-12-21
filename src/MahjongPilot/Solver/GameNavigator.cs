@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Drawing;
+using System.Text;
 using MahjongPilot.Capture;
 using MahjongPilot.Recognition;
 
@@ -7,28 +8,33 @@ namespace MahjongPilot.Solver;
 
 internal sealed class GameNavigator(
     WindowsDesktop desktop, nint handle, GameTextReader text, TimeSpan navigation, CancellationToken token, RunControl? control = null,
-    bool activate = false)
+    bool activate = false, string? unresolvedDirectory = null, string? routeMemoryPath = null)
 {
     private readonly HudReader hud = new();
     private readonly BoardReader board = new();
     private nint activeHandle = handle;
+    private readonly string? routeMemoryDirectory = routeMemoryPath;
+    private readonly Dictionary<string, DeadEndMemory> recordedByChallenge = [];
 
     public GameScreen Read() => Observe().Screen;
 
     public bool ShowsBoard(GameScreen screen, GameMode mode)
         => screen.StartChallenge() is null && !screen.HasLeavePrompt() && hud.Read(screen.Image, mode, token) is not null;
 
-    public (int ExitCode, int Moves, string? Reason) Play(GameMode mode, Settings settings)
+    public (int ExitCode, int Moves, string? Reason) Play(GameMode mode, Settings settings,
+        string? challengeKey = null)
     {
         ThrowIfStopped();
+        DeadEndMemory recorded = MemoryFor(mode, challengeKey);
         WaitForDealtTiles(mode, settings);
         WaitForBoardSettled(mode, settings);
         int moves = 0;
         int restarts = 0;
         int focusRecoveries = 0;
         int introRetries = 0;
-        var recorded = new DeadEndMemory();
-        var exhausted = new Dictionary<ulong, int>();
+        int rescans = 0;
+        bool unverifiedRetryPending = false;
+        int unverifiedMoves = 0;
         GamePlayer? activePlayer = null;
         try
         {
@@ -64,9 +70,19 @@ internal sealed class GameNavigator(
                         Mode = mode,
                         DryRun = false,
                         MaxMoves = settings.MaxMoves
-                    }, budget.Token, control, recorded, exhausted);
+                    }, budget.Token, control, recorded, unresolvedDirectory: unresolvedDirectory);
                     exitCode = activePlayer.Run();
                     moves += activePlayer.AppliedMoves;
+                    if (activePlayer.NeedsRetry)
+                    {
+                        unverifiedRetryPending = true;
+                        unverifiedMoves = Math.Max(unverifiedMoves, activePlayer.AppliedMoves);
+                    }
+                    Console.Error.WriteLine($"[{DateTime.Now:HH:mm:ss}] [solver] scope={challengeKey ?? "unknown"} mode={mode} "
+                        + $"pass={restarts + 1} exit={exitCode} moves={activePlayer.AppliedMoves} "
+                        + $"states={recorded.ObservedStateCount} failedEdges={recorded.FailedEdgeCount} "
+                        + $"checkpoints={recorded.RecordedSearchCheckpointCount} "
+                        + $"reason={activePlayer.StopReason ?? "none"}");
                     if (exitCode == 0) return (0, moves, null);
                 }
                 catch (HudNotFoundException ex)
@@ -92,13 +108,31 @@ internal sealed class GameNavigator(
                 catch (OperationCanceledException) when (budget.IsCancellationRequested && !token.IsCancellationRequested)
                 {
                     control?.Check();
-                    return (2, moves + (activePlayer?.AppliedMoves ?? 0), "Timed out after 10 minutes.");
+                    if (activePlayer is not null)
+                    {
+                        activePlayer.RecordTimeoutDeadEnd();
+                        moves += activePlayer.AppliedMoves;
+                        if (GamePlayer.ShouldRestartAfterUndos(restarts, settings.Restarts))
+                        {
+                            restarts++;
+                            Console.Error.WriteLine($"The timed-out board is stuck. Restarting attempt {restarts} of {settings.Restarts} from the recorded frontier.");
+                            RestartSameChallenge(mode, settings);
+                            activePlayer = null;
+                            continue;
+                        }
+                    }
+                    return (2, moves, "Timed out after 10 minutes.");
                 }
 
-                if (activePlayer.RestartRequested
-                    && GamePlayer.ShouldRestartAfterUndos(restarts, settings.Restarts))
+                GameScreen? stoppedScreen = activePlayer.RestartRequested ? null : Read();
+                bool failed = stoppedScreen is not null && ShowsFailedChallenge(stoppedScreen);
+                if (GamePlayer.ShouldRestartAfterUndos(restarts, settings.Restarts)
+                    && (activePlayer.RestartRequested || failed))
                 {
                     restarts++;
+                    rescans = 0;
+                    unverifiedRetryPending = false;
+                    unverifiedMoves = 0;
                     Console.Error.WriteLine($"The board is stuck. Restarting attempt {restarts} of {settings.Restarts} from the recorded tile patterns.");
                     try
                     {
@@ -113,12 +147,53 @@ internal sealed class GameNavigator(
                         }
                         catch (InvalidOperationException ex)
                         {
-                            return (exitCode, moves, activePlayer.StopReason ?? ex.Message);
+                            return (exitCode, moves, DescribeRestartFailure(activePlayer.StopReason, ex.Message));
                         }
                     }
                     catch (InvalidOperationException ex)
                     {
-                        return (exitCode, moves, activePlayer.StopReason ?? ex.Message);
+                        return (exitCode, moves, DescribeRestartFailure(activePlayer.StopReason, ex.Message));
+                    }
+                    continue;
+                }
+                if (stoppedScreen is not null && !failed)
+                {
+                    if (hud.IsWin(stoppedScreen.Image, mode, token)) return (0, moves, null);
+                    if (rescans < 2 && HasPlayablePair(stoppedScreen, mode, settings))
+                    {
+                        rescans++;
+                        Console.Error.WriteLine("The active board still has a recognizable pair. Reading it again.");
+                        WaitMs(300);
+                        continue;
+                    }
+                }
+                if (GamePlayer.ShouldRestartAfterUnverified(unverifiedRetryPending,
+                    unverifiedMoves, restarts, settings.Restarts))
+                {
+                    restarts++;
+                    rescans = 0;
+                    unverifiedRetryPending = false;
+                    unverifiedMoves = 0;
+                    Console.Error.WriteLine($"The board could not be verified. Restarting attempt {restarts} of {settings.Restarts} from the recorded search frontier.");
+                    try
+                    {
+                        RestartSameChallenge(mode, settings);
+                    }
+                    catch (GameWindowFocusException) when (activate)
+                    {
+                        RestoreForeground(budget.Token);
+                        try
+                        {
+                            RestartSameChallenge(mode, settings);
+                        }
+                        catch (InvalidOperationException ex)
+                        {
+                            return (exitCode, moves, DescribeRestartFailure(activePlayer.StopReason, ex.Message));
+                        }
+                    }
+                    catch (InvalidOperationException ex)
+                    {
+                        return (exitCode, moves, DescribeRestartFailure(activePlayer.StopReason, ex.Message));
                     }
                     continue;
                 }
@@ -128,8 +203,52 @@ internal sealed class GameNavigator(
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
         {
             control?.Check();
+            activePlayer?.RecordTimeoutDeadEnd();
             return (2, moves + (activePlayer?.AppliedMoves ?? 0), "Timed out after 10 minutes.");
         }
+    }
+
+    private static bool ShowsFailedChallenge(GameScreen screen)
+        => screen.LeaveDeadEnd() is not null || screen.RetryChallenge() is not null;
+
+    private bool HasPlayablePair(GameScreen screen, GameMode mode, Settings settings)
+    {
+        if (screen.StartChallenge() is not null || screen.HasLeavePrompt()
+            || hud.Read(screen.Image, mode, token) is not { } state) return false;
+        BoardView visible = board.Read(screen.Image, state.Board, settings.Theme, settings.Style, token,
+            state.ThemeSampleY, state.Counters, recovery: true, allowGold: mode == GameMode.GoldenTiles);
+        return MovePlanner.Find(visible, mode, token, state.Counters, recovery: true).Length > 0;
+    }
+
+    private static string DescribeRestartFailure(string? stop, string restart)
+        => stop is null ? restart : $"{stop} {restart}";
+
+    internal static string RouteMemoryFile(string directory, string? challengeKey, GameMode mode)
+    {
+        string scope = string.IsNullOrWhiteSpace(challengeKey) ? "unknown" : challengeKey.Trim();
+        var safe = new StringBuilder(scope.Length);
+        foreach (char c in scope)
+            safe.Append(Array.IndexOf(Path.GetInvalidFileNameChars(), c) >= 0 ? '_' : c);
+        return Path.Combine(directory, $"{safe}-{mode}.json");
+    }
+
+    private DeadEndMemory MemoryFor(GameMode mode, string? challengeKey)
+    {
+        if (routeMemoryDirectory is null) return new DeadEndMemory(logger: Console.Error.WriteLine);
+        string file = RouteMemoryFile(routeMemoryDirectory, challengeKey, mode);
+        Console.Error.WriteLine($"[{DateTime.Now:HH:mm:ss}] [route-memory] scope={challengeKey ?? "unknown"} mode={mode} file={file}");
+        return recordedByChallenge.TryGetValue(file, out DeadEndMemory? memory)
+            ? memory
+            : recordedByChallenge[file] = DeadEndMemory.Load(file, Console.Error.WriteLine);
+    }
+
+    internal void ForgetRouteMemory(GameMode mode, string? challengeKey)
+    {
+        if (routeMemoryDirectory is null) return;
+        string file = RouteMemoryFile(routeMemoryDirectory, challengeKey, mode);
+        recordedByChallenge.Remove(file);
+        if (DeadEndMemory.DeleteRouteMemoryFile(file, Console.Error.WriteLine))
+            Console.Error.WriteLine($"[{DateTime.Now:HH:mm:ss}] [route-memory] removed completed scope {challengeKey ?? "unknown"}.");
     }
 
     private void RestartSameChallenge(GameMode mode, Settings settings)
@@ -146,7 +265,7 @@ internal sealed class GameNavigator(
             {
                 last = ex;
                 Console.Error.WriteLine(ex.Message);
-                DismissNoMovesDialog();
+                DismissNoMovesDialog(mode);
             }
         }
         throw last!;
@@ -158,8 +277,16 @@ internal sealed class GameNavigator(
         int backs = 0;
         for (int attempt = 0; attempt < 12; attempt++)
         {
-            DismissNoMovesDialog();
+            DismissNoMovesDialog(mode);
             var (position, screen) = Observe();
+            if (screen.RetryChallenge() is { } retry)
+            {
+                Console.Error.WriteLine("Retrying the same challenge from its result screen.");
+                desktop.Click(position, GameScreen.Center(retry));
+                reopened = true;
+                WaitMs(700);
+                break;
+            }
             if (screen.HasLeavePrompt() && screen.ConfirmLeave() is { } confirm)
             {
                 Console.Error.WriteLine("Confirming the leave, then opening the same challenge again.");
@@ -200,13 +327,29 @@ internal sealed class GameNavigator(
         WaitForBoardSettled(mode, settings);
     }
 
-    private void DismissNoMovesDialog()
+    private void DismissNoMovesDialog(GameMode mode)
     {
         var (position, screen) = Observe();
         if (screen.LeaveDeadEnd() is { } end)
         {
             desktop.Click(position, GameScreen.Center(end));
             WaitMs(550);
+            return;
+        }
+        if (mode != GameMode.LightningTiles)
+        {
+            if (screen.EndGame() is { } endButton)
+            {
+                desktop.Click(position, GameScreen.Center(endButton));
+                WaitMs(550);
+                return;
+            }
+            if (HudReader.LooksLikeNoMovesPanel(screen.Image))
+            {
+                desktop.Click(position, GameScreen.Center(screen.Area(0.52, 0.58, 0.74, 0.68)));
+                WaitMs(550);
+                return;
+            }
             return;
         }
         if (!HudReader.LooksLikeNoMovesPanel(screen.Image)) return;
@@ -261,7 +404,7 @@ internal sealed class GameNavigator(
                 && face.Pattern.Sum(value => value * value) > 135_000) >= 4;
     }
 
-    private void WaitForBoardSettled(GameMode mode, Settings settings)
+    internal void WaitForBoardSettled(GameMode mode, Settings settings)
     {
         var sw = Stopwatch.StartNew();
         PixelImage? previous = null;
@@ -421,7 +564,7 @@ internal sealed class GameNavigator(
         return null;
     }
 
-    private (WindowPosition Position, GameScreen Screen) Observe()
+    internal (WindowPosition Position, GameScreen Screen) Observe()
     {
         ThrowIfStopped();
         var waiting = Stopwatch.StartNew();
@@ -460,7 +603,7 @@ internal sealed class GameNavigator(
         }
     }
 
-    private void WaitMs(int ms)
+    internal void WaitMs(int ms)
     {
         if (control is not null)
         {

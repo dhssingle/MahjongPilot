@@ -3,10 +3,27 @@ using MahjongPilot.Recognition;
 
 namespace MahjongPilot.Solver;
 
-internal sealed record Move(Face First, Face Second, double Distance, bool Special, int Opens)
+internal sealed record Move(Face First, Face Second, double Distance, bool Special, int Opens, bool Uncertain = false)
 {
     public Point A => First.Center;
     public Point B => Second.Center;
+
+    public bool SameSlots(Move other) => Near(First, other.First) && Near(Second, other.Second)
+        || Near(First, other.Second) && Near(Second, other.First);
+
+    public bool SharesSlot(Move other) => Near(First, other.First) || Near(First, other.Second)
+        || Near(Second, other.First) || Near(Second, other.Second);
+
+    public bool SameTilesAtSlots(Move other) => SameTile(First, other.First) && SameTile(Second, other.Second)
+        || SameTile(First, other.Second) && SameTile(Second, other.First);
+
+    private static bool SameTile(Face a, Face b) => a.Kind == b.Kind && !MovePlanner.NamesDisagree(a, b) && Near(a, b);
+
+    private static bool Near(Face a, Face b)
+    {
+        int tolerance = Math.Max(10, Math.Min(a.Bounds.Width, b.Bounds.Width) / 3);
+        return Math.Abs(a.Center.X - b.Center.X) <= tolerance && Math.Abs(a.Center.Y - b.Center.Y) <= tolerance;
+    }
 }
 
 internal static class MovePlanner
@@ -212,7 +229,7 @@ internal static class MovePlanner
             for (int j = i + 1; j < free.Length; j++)
             {
                 Face b = free[j];
-                if (Overlaps(a.Bounds, b.Bounds)) continue;
+                if (Overlaps(a.Bounds, b.Bounds) && !CanPairAcrossStaggeredOverlap(a, b, board.TileWidth)) continue;
                 bool special = mode == GameMode.GoldenTiles
                     && a.Kind == FaceKind.Gold && b.Kind == FaceKind.Gold;
                 if (a.Kind == FaceKind.Lightning || b.Kind == FaceKind.Lightning)
@@ -222,7 +239,7 @@ internal static class MovePlanner
                 }
                 bool wildcard = a.Kind == b.Kind && a.Kind is FaceKind.Amber or FaceKind.Green;
                 if (a.Kind != b.Kind) continue;
-                if (NamesDisagree(a, b)) continue;
+                bool namesDisagree = NamesDisagree(a, b);
                 bool namedPair = NamesAgree(a, b);
                 if (a.Rank.HasValue && b.Rank.HasValue && a.Rank != b.Rank) continue;
                 if ((a.Rank.HasValue || b.Rank.HasValue) && a.RankHue is { } hueA && b.RankHue is { } hueB
@@ -242,19 +259,33 @@ internal static class MovePlanner
                         maxPossibleLimit = limit = .31;
                 }
 
-                double distance = special ? .035 : wildcard ? (mode == GameMode.ScoreAttack ? .09 : .135)
+                double distance = special ? .035 : wildcard ? .09
                     : namedPair ? .04
                     : similarity.GetDistance(idxA, freeIndices[j], maxPossibleLimit);
-                if (!namedPair && distance > limit) continue;
+                if (namesDisagree && distance < .08) continue;
+                bool uncertain = namesDisagree;
+                if (!namedPair && distance > limit)
+                {
+                    // Keep a narrow visual-neighbor tier for the end of the queue. The
+                    // player will click it only after reliable pairs are exhausted and
+                    // will remove it permanently if the board does not change.
+                    bool wideRetry = recovery || deadEnds is { HasRecords: true };
+                    double uncertainLimit = namesDisagree
+                        ? .45
+                        : wideRetry && (a.Name is null || b.Name is null) ? .70 : Math.Min(.30, limit + .08);
+                    if (distance > uncertainLimit) continue;
+                    uncertain = true;
+                }
                 // Character tiles share an identical red '萬' bottom half; verify the top rank glyph directly
                 // so neighboring ranks like 二萬 and 三萬 are never falsely paired.
                 if (!namedPair && !special && !wildcard && a.Kind == FaceKind.Regular && !a.Rank.HasValue && !b.Rank.HasValue
                     && distance >= .08
                     && ((ClassifySuit(a) == SuitGroup.Character && ClassifySuit(b) == SuitGroup.Character)
                         || (similarity.IsBottomRedCharacter(idxA) && similarity.IsBottomRedCharacter(freeIndices[j])))
+                    && !uncertain
                     && BoardReader.CompareTopHalf(a.Pattern, b.Pattern) > (recovery ? .205 : .185))
                     continue;
-                pairs.Add(new Move(a, b, distance, special, benA + rawBenefits[b]));
+                pairs.Add(new Move(a, b, distance, special, benA + rawBenefits[b], uncertain));
             }
         }
 
@@ -292,10 +323,14 @@ internal static class MovePlanner
             }
         }
 
+        PrioritizeIsolatedPairs(pairs, free, mode,
+            recovery || deadEnds is { HasRecords: true });
+        PenalizeStrandedPartners(pairs, free, recovery || deadEnds is { HasRecords: true });
+
         if (allFaces.Length >= 4 && pairs.Count > 1)
         {
             var lookahead = BoardSolver.Evaluate(board, mode, pairs, countdowns, preview, token,
-                activeSuit, deadEnds, boardArea, similarity, faceSuits);
+                activeSuit, deadEnds, boardArea, similarity, faceSuits, recovery);
             if (lookahead.Count > 0)
             {
                 for (int i = 0; i < pairs.Count; i++)
@@ -306,6 +341,12 @@ internal static class MovePlanner
                 }
             }
         }
+
+        // Keep a final tier for a face that may have been marked blocked by the
+        // visibility classifier. It is tried only after every normal pair and is
+        // removed by GamePlayer when the click leaves the board unchanged.
+        if (recovery || deadEnds is { HasRecords: true })
+            AddSuspectBlockedPairs(pairs, allFaces, freeIndices, similarity, mode, board.TileWidth);
 
         var urgent = countdowns?.Where(c => c.MovesLeft <= 1).ToArray();
         if (urgent is { Length: > 0 } && pairs.Any(move => move.First.Lightning is { } lt
@@ -329,11 +370,46 @@ internal static class MovePlanner
         double reliableTier = mode is GameMode.LightningTiles or GameMode.GoldenTiles ? .17 : .13;
         return pairs.OrderByDescending(move => move.Special)
             .ThenBy(move => move.First.Lightning?.MovesLeft ?? int.MaxValue)
+            .ThenBy(move => move.Uncertain)
             .ThenBy(move => move.Distance >= .13 && HasMuchBetterSharedMove(bestByPoint, move))
             .ThenBy(move => move.Distance >= .20 ? 2 : move.Distance >= reliableTier ? 1 : 0)
             .ThenByDescending(move => move.Opens)
             .ThenBy(move => move.Distance)
             .ToArray();
+    }
+
+    private static void AddSuspectBlockedPairs(List<Move> pairs, Face[] faces, List<int> freeIndices,
+        PairSimilarityCache similarity, GameMode mode, int tileWidth)
+    {
+        if (tileWidth <= 0) return;
+        var free = freeIndices.ToHashSet();
+        for (int i = 0; i < faces.Length; i++)
+        {
+            Face first = faces[i];
+            if (first.Available || free.Contains(i)) continue;
+            for (int j = 0; j < faces.Length; j++)
+            {
+                if (i == j || !faces[j].Available || pairs.Any(move => move.SameSlots(new Move(first, faces[j], 0, false, 0)))) continue;
+                Face second = faces[j];
+                if (first.Kind != second.Kind) continue;
+                if (Overlaps(first.Bounds, second.Bounds)
+                    && !CanPairAcrossStaggeredOverlap(first, second, tileWidth)) continue;
+                if (first.Kind == FaceKind.Gold && mode != GameMode.GoldenTiles) continue;
+                if (first.Kind == FaceKind.Lightning)
+                {
+                    if (first.Lightning is null || second.Lightning is null
+                        || first.Lightning != second.Lightning) continue;
+                }
+                else if (first.Kind is not (FaceKind.Amber or FaceKind.Green))
+                {
+                    double distance = NamesAgree(first, second)
+                        ? .04
+                        : similarity.GetDistance(i, j, .70);
+                    if (double.IsPositiveInfinity(distance) || distance > .70) continue;
+                }
+                pairs.Add(new Move(first, second, .30, first.Kind is FaceKind.Gold or FaceKind.Lightning, -1000, true));
+            }
+        }
     }
 
     private static void RecordPointMin(Dictionary<Point, (double Best, double Second, Move? BestMove)> map, Point pt, Move move)
@@ -493,6 +569,23 @@ internal static class MovePlanner
         return hit.Width > Math.Min(a.Width, b.Width) * .15 && hit.Height > Math.Min(a.Height, b.Height) * .15;
     }
 
+    // A perspective step can make two free faces overlap at their rims even though
+    // the game treats them as separate tiles. A true vertical stack keeps the same
+    // column, so only a visibly staggered pair may bypass the overlap guard.
+    internal static bool CanPairAcrossStaggeredOverlap(Face a, Face b, int tileWidth)
+    {
+        if (!a.Available || !b.Available || tileWidth <= 0) return false;
+        if (a.Kind != b.Kind) return false;
+        Rectangle hit = Rectangle.Intersect(a.Bounds, b.Bounds);
+        if (hit.Width <= 0 || hit.Height <= 0) return false;
+        int dx = Math.Abs(a.Center.X - b.Center.X);
+        int minWidth = Math.Min(a.Bounds.Width, b.Bounds.Width);
+        int minHeight = Math.Min(a.Bounds.Height, b.Bounds.Height);
+        return dx >= Math.Max(4, tileWidth * .16)
+            && hit.Width <= minWidth * .86
+            && hit.Height <= minHeight * .48;
+    }
+
     private static void EnhancePairs(List<Move> pairs, Face[] free, BoardView board, GameMode mode, SuitGroup activeSuit,
         Dictionary<Face, int> rawBenefits, PairSimilarityCache similarity, SuitGroup[]? faceSuits)
     {
@@ -613,6 +706,58 @@ internal static class MovePlanner
 
             if (bonus != 0) pairs[i] = m with { Opens = m.Opens + bonus };
         }
+    }
+
+    private static void PrioritizeIsolatedPairs(List<Move> pairs, Face[] free, GameMode mode, bool recovery)
+    {
+        if (!recovery || mode is not (GameMode.Classic or GameMode.DailyClassic) || pairs.Count < 2) return;
+        var counts = new Dictionary<Face, int>(free.Length, ReferenceEqualityComparer.Instance);
+        foreach (Face face in free) counts[face] = 0;
+        foreach (Move move in pairs)
+        {
+            if (counts.ContainsKey(move.First)) counts[move.First]++;
+            if (counts.ContainsKey(move.Second)) counts[move.Second]++;
+        }
+
+        for (int i = 0; i < pairs.Count; i++)
+        {
+            Move move = pairs[i];
+            if (move.Uncertain || move.Special) continue;
+            int first = counts.GetValueOrDefault(move.First);
+            int second = counts.GetValueOrDefault(move.Second);
+            int bonus = Math.Max(IsolationBonus(first), IsolationBonus(second));
+            if (bonus > 0) pairs[i] = move with { Opens = move.Opens + bonus };
+        }
+
+        static int IsolationBonus(int count) => count switch
+        {
+            1 => 90,
+            2 => 28,
+            _ => 0
+        };
+    }
+
+    internal static void PenalizeStrandedPartners(List<Move> pairs, Face[] free, bool recovery)
+    {
+        if (!recovery || pairs.Count < 3) return;
+        for (int i = 0; i < pairs.Count; i++)
+        {
+            Move move = pairs[i];
+            if (move.Special) continue;
+            int stranded = 0;
+            foreach (Face face in free)
+            {
+                if (ReferenceEquals(face, move.First) || ReferenceEquals(face, move.Second)) continue;
+                Move[] options = pairs.Where(candidate => Touches(candidate, face)).ToArray();
+                if (options.Length > 0 && options.All(candidate => candidate.SharesSlot(move)))
+                    stranded++;
+            }
+            if (stranded > 0)
+                pairs[i] = move with { Opens = move.Opens - stranded * 160 };
+        }
+
+        static bool Touches(Move move, Face face)
+            => ReferenceEquals(move.First, face) || ReferenceEquals(move.Second, face);
     }
 
     private static bool WillImmediatelyFree(Face removedA, Face removedB, Face blocked, BoardView board)
