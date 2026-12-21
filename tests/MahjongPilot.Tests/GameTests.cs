@@ -27,6 +27,145 @@ public sealed class GameTests
     }
 
     [Fact]
+    public void FailedDailyResultOpensTheSameChallengeUsingRetry()
+    {
+        using var bitmap = new Bitmap(1482, 1151);
+        var image = new PixelImage(bitmap);
+        var failure = new TextWord("挑战未完成！", new Rectangle(405, 195, 310, 55));
+        var retry = new TextWord("再试一次", new Rectangle(290, 839, 139, 35));
+        var home = new TextWord("主页", new Rectangle(710, 840, 70, 35));
+        Assert.Equal(retry.Bounds, new GameScreen(image, [[failure], [retry, home]]).RetryChallenge());
+        Assert.Null(new GameScreen(image, [[failure with { Text = "挑战完成！" }], [retry, home]]).RetryChallenge());
+    }
+
+    [Fact]
+    public void TranquilityNineBambooRequiresOchreInAllThreeRows()
+    {
+        using var bitmap = new Bitmap(57, 78);
+        using var graphics = Graphics.FromImage(bitmap);
+        using var green = new SolidBrush(Color.FromArgb(69, 135, 40));
+        using var ochre = new SolidBrush(Color.FromArgb(155, 119, 47));
+        graphics.Clear(Color.WhiteSmoke);
+        for (int y = 9; y <= 51; y += 21)
+        {
+            graphics.FillRectangle(green, 11, y, 10, 16);
+            graphics.FillRectangle(green, 34, y, 10, 16);
+        }
+        var bounds = new Rectangle(0, 0, 57, 78);
+        Assert.False(TileReader.HasNineBambooColors(new PixelImage(bitmap), bounds));
+        graphics.FillRectangle(ochre, 23, 30, 8, 16);
+        Assert.False(TileReader.HasNineBambooColors(new PixelImage(bitmap), bounds));
+        graphics.FillRectangle(ochre, 23, 9, 8, 16);
+        graphics.FillRectangle(ochre, 23, 51, 8, 16);
+        Assert.True(TileReader.HasNineBambooColors(new PixelImage(bitmap), bounds));
+    }
+
+    [Fact]
+    public void ACharacterRankWithTallBlueInkCannotBeOneWan()
+    {
+        using var bitmap = new Bitmap(58, 79);
+        using var graphics = Graphics.FromImage(bitmap);
+        using var ink = new SolidBrush(Color.FromArgb(25, 35, 104));
+        graphics.Clear(Color.WhiteSmoke);
+        graphics.FillRectangle(ink, 13, 16, 32, 4);
+        var bounds = new Rectangle(0, 0, 58, 79);
+        Assert.False(TileReader.HasTallWanRank(new PixelImage(bitmap), bounds));
+        graphics.FillRectangle(ink, 26, 9, 4, 7);
+        graphics.FillRectangle(ink, 15, 23, 4, 9);
+        graphics.FillRectangle(ink, 39, 23, 4, 9);
+        Assert.True(TileReader.HasTallWanRank(new PixelImage(bitmap), bounds));
+    }
+
+    [Fact]
+    public void ClassicUndoPrefersAChangedPartnerAndDoesNotRepeatTheOldPair()
+    {
+        var hud = new Hud(GameMode.Classic, 12, 2, null, null, null, Rectangle.Empty, 0);
+        Face a = MakeFace(20, FaceKind.Regular, true, []);
+        Face b = MakeFace(80, FaceKind.Regular, true, []);
+        Face c = MakeFace(140, FaceKind.Regular, true, []);
+        Face d = MakeFace(200, FaceKind.Regular, true, []);
+        Face e = MakeFace(260, FaceKind.Regular, true, []);
+        var previous = new Move(a, b, .04, false, 3);
+        var alternate = new Move(a, c, .04, false, 1);
+        var independent = new Move(d, e, .04, false, 4);
+        var choice = new GamePlayer.Branch(hud, [independent, previous, alternate], 40) { Before = ([], []) };
+        choice.RecordAttempt(previous);
+        var recent = new GamePlayer.Branch(hud, [independent], 40) { Before = ([], []) };
+        recent.RecordAttempt(independent);
+        var dead = new GamePlayer.Branch(hud, [], 40);
+
+        Assert.Equal(2, GamePlayer.ClassicUndoDepth([dead, recent, choice]));
+        choice.PreferAlternative();
+        Assert.Same(alternate, choice.Next());
+        choice.RecordAttempt(alternate);
+        Assert.Same(independent, choice.Next());
+    }
+
+    [Fact]
+    public void ReopenedDailyDealKeepsTheOnlyPairAndPrefersAChangedPartnerWhenAvailable()
+    {
+        var memory = new DeadEndMemory();
+        Face a = MakeFace(20, FaceKind.Regular, true, []);
+        Face b = MakeFace(80, FaceKind.Regular, true, []);
+        Face c = MakeFace(140, FaceKind.Regular, true, []);
+        Face d = MakeFace(200, FaceKind.Regular, true, []);
+        Face e = MakeFace(260, FaceKind.Regular, true, []);
+        var failed = new Move(a, b, .04, false, 99);
+        var replacement = new Move(a, c, .04, false, 1);
+        var independent = new Move(d, e, .04, false, 4);
+        Assert.True(memory.RecordFailedChoice(failed));
+        Assert.False(memory.RecordFailedChoice(failed));
+        Assert.Same(failed, Assert.Single(memory.OrderAfterReopening([failed])));
+        Assert.Equal([replacement, independent, failed], memory.OrderAfterReopening([failed, independent, replacement]));
+    }
+
+    [Fact]
+    public void ClassicReshuffleDistinguishesASecondChanceFromTheSpendConfirmation()
+    {
+        using var bitmap = new Bitmap(1482, 1151);
+        var image = new PixelImage(bitmap);
+        var yes = new TextWord("是", new Rectangle(562, 640, 45, 35));
+        var normal = new GameScreen(image, [[new TextWord("重新洗牌", new Rectangle(270, 483, 200, 45))], [yes]]);
+        var bonus = new GameScreen(image, [[new TextWord("第二次机会", new Rectangle(270, 483, 200, 45))],
+            [new TextWord("重新洗牌的机会", new Rectangle(450, 548, 200, 35))], [yes]]);
+
+        Assert.Equal(yes.Bounds, ClassicScreen.ShuffleConfirm(normal));
+        Assert.True(ClassicScreen.IsSecondChance(bonus));
+        Assert.Null(ClassicScreen.ShuffleConfirm(bonus));
+        Assert.Equal(yes.Bounds, ClassicScreen.DialogButton(bonus, accept: true));
+    }
+
+    [Fact]
+    public void ClassicRestartCanReadTheSidebarWhenBoardOcrCrowdsOutTheLabel()
+    {
+        using var bitmap = new Bitmap(1482, 1151);
+        using var graphics = Graphics.FromImage(bitmap);
+        graphics.Clear(Color.ForestGreen);
+        graphics.FillRectangle(Brushes.Black, 0, 122, 450, 1029);
+        Assert.Null(ClassicScreen.Restart(new GameScreen(new PixelImage(bitmap), [])));
+        graphics.FillRectangle(Brushes.White, 31, 207, 8, 33);
+        graphics.FillRectangle(Brushes.White, 20, 219, 33, 8);
+
+        var button = ClassicScreen.Restart(new GameScreen(new PixelImage(bitmap), []));
+        Assert.NotNull(button);
+        Assert.True(button.Value.Contains(137, 225));
+    }
+
+    [Theory]
+    [InlineData("0", "00", true)]
+    [InlineData("1", "00", false)]
+    public void ClassicFreshClockHandlesSplitDigits(string minutes, string seconds, bool fresh)
+    {
+        using var bitmap = new Bitmap(1482, 1151);
+        var screen = new GameScreen(new PixelImage(bitmap), [[
+            new TextWord("时间", new Rectangle(727, 64, 76, 34)),
+            new TextWord(minutes, new Rectangle(818, 64, 22, 34)),
+            new TextWord("：", new Rectangle(842, 64, 11, 34)),
+            new TextWord(seconds, new Rectangle(856, 64, 48, 34))]]);
+        Assert.Equal(fresh, ClassicScreen.HasFreshClock(screen));
+    }
+
+    [Fact]
     public void GoldenProgressCanAdvanceWithoutTheScoreBeingRead()
     {
         var before = new Hud(GameMode.GoldenTiles, null, null, null, 1, 4, Rectangle.Empty, 0);
@@ -141,6 +280,73 @@ public sealed class GameTests
         Assert.Equal(2, hits.Length);
         Assert.True(hits[0].Contains(122, 101));
         Assert.True(hits[1].Contains(302, 220));
+    }
+
+    [Theory]
+    [InlineData(0, 64)]
+    [InlineData(48, 0)]
+    public void FindsBothHintedTilesWhenTheirHighlightsTouch(int dx, int dy)
+    {
+        using var initial = new Bitmap(500, 360);
+        using var highlighted = new Bitmap(500, 360);
+        using (var graphics = Graphics.FromImage(initial)) graphics.Clear(Color.LightBlue);
+        using var cue = Graphics.FromImage(highlighted);
+        cue.Clear(Color.LightBlue);
+        cue.FillRectangle(Brushes.LightGoldenrodYellow, 160, 85, 48, 64);
+        cue.FillRectangle(Brushes.LightGoldenrodYellow, 160 + dx, 85 + dy, 48, 64);
+
+        Rectangle[] hits = HintReader.Find(new PixelImage(initial), new PixelImage(highlighted),
+            new Rectangle(0, 40, 500, 310), 50);
+
+        Assert.Equal(2, hits.Length);
+        Assert.True(hits[0].Contains(184, 117));
+        Assert.True(hits[1].Contains(184 + dx, 117 + dy));
+    }
+
+    [Fact]
+    public void FindsHintedSeasonTilesWhenTheGlowMakesThemPaler()
+    {
+        using var initial = new Bitmap(500, 360);
+        using var highlighted = new Bitmap(500, 360);
+        var first = new Rectangle(150, 85, 48, 64);
+        var second = new Rectangle(275, 185, 48, 64);
+        using (var graphics = Graphics.FromImage(initial))
+        using (var season = new SolidBrush(Color.FromArgb(243, 200, 49)))
+        {
+            graphics.Clear(Color.LightBlue);
+            graphics.FillRectangle(season, first);
+            graphics.FillRectangle(season, second);
+        }
+        using (var graphics = Graphics.FromImage(highlighted))
+        using (var glow = new SolidBrush(Color.FromArgb(243, 225, 108)))
+        {
+            graphics.Clear(Color.LightBlue);
+            graphics.FillRectangle(glow, first);
+            graphics.FillRectangle(glow, second);
+        }
+
+        Rectangle[] hits = HintReader.Find(new PixelImage(initial), new PixelImage(highlighted),
+            new Rectangle(0, 40, 500, 310), 50);
+
+        Assert.Equal(2, hits.Length);
+        Assert.True(hits[0].Contains(174, 117));
+        Assert.True(hits[1].Contains(299, 217));
+    }
+
+    [Fact]
+    public void DoesNotTreatTwoComponentsOfTheSameHintedTileAsAPair()
+    {
+        using var initial = new Bitmap(500, 360);
+        using var highlighted = new Bitmap(500, 360);
+        using (var graphics = Graphics.FromImage(initial)) graphics.Clear(Color.LightBlue);
+        using var cue = Graphics.FromImage(highlighted);
+        cue.Clear(Color.LightBlue);
+        cue.FillRectangle(Brushes.LightGoldenrodYellow, 150, 85, 56, 74);
+        cue.FillRectangle(Brushes.LightBlue, 157, 92, 42, 60);
+        cue.FillRectangle(Brushes.LightGoldenrodYellow, 162, 99, 32, 46);
+
+        Assert.Empty(HintReader.Find(new PixelImage(initial), new PixelImage(highlighted),
+            new Rectangle(0, 40, 500, 310), 50));
     }
 
     [Fact]
@@ -561,6 +767,432 @@ public sealed class GameTests
     }
 
     [Fact]
+    public void PlannerPairsFreeTilesWithAStaggeredPerspectiveOverlap()
+    {
+        var pat = new float[22 * 28 * 3];
+        var upper = new Face(new Rectangle(1009, 434, 49, 66), FaceKind.Regular, true, pat, 184)
+        {
+            Name = "四筒"
+        };
+        var lower = new Face(new Rectangle(994, 483, 47, 65), FaceKind.Regular, true, pat, 190)
+        {
+            Name = "四筒"
+        };
+
+        Move[] moves = MovePlanner.Find(new BoardView(Theme.Tranquility, [upper, lower], 48), GameMode.DailyClassic, default);
+
+        Assert.Single(moves);
+        Assert.Equal((upper.Center, lower.Center), (moves[0].A, moves[0].B));
+    }
+
+    [Fact]
+    public void RouteMemoryDefersAnEdgeThatFailedOnAnEarlierRetry()
+    {
+        float[] pattern = new float[22 * 28 * 3];
+        var faces = new[]
+        {
+            MakeFace(40, FaceKind.Regular, true, pattern) with { Name = "一筒" },
+            MakeFace(140, FaceKind.Regular, true, pattern) with { Name = "一筒" },
+            MakeFace(240, FaceKind.Regular, true, pattern) with { Name = "一筒" },
+            MakeFace(340, FaceKind.Regular, true, pattern) with { Name = "一筒" }
+        };
+        var board = new BoardView(Theme.Tranquility, faces, 40);
+        var memory = new DeadEndMemory();
+        Rectangle area = new(0, 0, 500, 500);
+        string state = memory.ObserveState(board, area, GameMode.DailyClassic);
+        Move[] moves = MovePlanner.Find(board, GameMode.DailyClassic, default);
+        memory.RecordMoveOutcome(state, moves[0], board, area, confirmed: false, GameMode.DailyClassic);
+
+        Move[] reordered = memory.OrderRecordedRoutes(state, moves, board, area, GameMode.DailyClassic);
+
+        Assert.NotEqual((moves[0].A, moves[0].B), (reordered[0].A, reordered[0].B));
+        Assert.DoesNotContain(reordered, move => move.SameSlots(moves[0]));
+    }
+
+    [Fact]
+    public void RouteMemoryMergesSmallPositionAndOcrJitter()
+    {
+        float[] pattern = new float[22 * 28 * 3];
+        var first = new BoardView(Theme.Tranquility,
+            [MakeFace(40, FaceKind.Regular, true, pattern) with { Name = "五萬" },
+             MakeFace(140, FaceKind.Regular, true, pattern) with { Name = "六萬" }], 40);
+        var shifted = new BoardView(Theme.Tranquility,
+            [MakeFace(43, FaceKind.Regular, true, pattern) with { Name = "筒" },
+             MakeFace(143, FaceKind.Regular, true, pattern) with { Name = "未知" }], 40);
+        Rectangle area = new(0, 0, 500, 500);
+        var memory = new DeadEndMemory();
+        string firstKey = memory.ObserveState(first, area, GameMode.LightningTiles);
+        string shiftedKey = memory.ObserveState(shifted, area, GameMode.LightningTiles);
+
+        Assert.Equal(firstKey, shiftedKey);
+    }
+
+    [Fact]
+    public void FailedSearchFrontierSurvivesAProcessReload()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"mahjong-route-{Guid.NewGuid():N}.json");
+        try
+        {
+            float[] pattern = new float[22 * 28 * 3];
+            var first = MakeFace(40, FaceKind.Regular, true, pattern);
+            var second = MakeFace(140, FaceKind.Regular, true, pattern);
+            var alternate = MakeFace(240, FaceKind.Regular, true, pattern);
+            var independentFirst = MakeFace(340, FaceKind.Regular, true, pattern);
+            var independentSecond = MakeFace(440, FaceKind.Regular, true, pattern);
+            var board = new BoardView(Theme.Tranquility,
+                [first, second, alternate, independentFirst, independentSecond], 40);
+            Rectangle area = new(0, 0, 600, 600);
+            var memory = new DeadEndMemory(path);
+            string state = memory.ObserveState(board, area, GameMode.DailyClassic);
+            var failed = new Move(first, second, .04, false, 2);
+            var replacement = new Move(first, alternate, .04, false, 1);
+            var independent = new Move(independentFirst, independentSecond, .04, false, 4);
+
+            Assert.True(memory.RecordFailedChoice(state, failed, board, area, GameMode.DailyClassic));
+
+            var reloaded = DeadEndMemory.Load(path);
+            Move[] reordered = reloaded.OrderAfterReopening(state,
+                [failed, independent, replacement], board, area, GameMode.DailyClassic);
+
+            Assert.Equal((replacement.A, replacement.B), (reordered[0].A, reordered[0].B));
+            Assert.Equal(1, reloaded.RecordedSearchCheckpointCount);
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void StateSignatureSeparatesConfidentNamesAndPatternIdentity()
+    {
+        Rectangle area = new(0, 0, 600, 600);
+        Face named = MakeFace(40, FaceKind.Regular, true, []) with { Name = "五萬", NameScore = .92f };
+        Face otherName = named with { Name = "六萬" };
+        var namedBoard = new BoardView(Theme.Tranquility, [named], 40);
+        var otherNamedBoard = new BoardView(Theme.Tranquility, [otherName], 40);
+        var memory = new DeadEndMemory();
+
+        Assert.NotEqual(memory.ObserveState(namedBoard, area, GameMode.DailyClassic),
+            memory.ObserveState(otherNamedBoard, area, GameMode.DailyClassic));
+
+        float[] firstPattern = new float[22 * 28 * 3];
+        float[] secondPattern = new float[firstPattern.Length];
+        secondPattern[0] = -192;
+        var firstBoard = new BoardView(Theme.Tranquility,
+            [MakeFace(40, FaceKind.Regular, true, firstPattern)], 40);
+        var secondBoard = new BoardView(Theme.Tranquility,
+            [MakeFace(40, FaceKind.Regular, true, secondPattern)], 40);
+        Assert.NotEqual(memory.ObserveState(firstBoard, area, GameMode.DailyClassic),
+            memory.ObserveState(secondBoard, area, GameMode.DailyClassic));
+    }
+
+    [Fact]
+    public async Task ConcurrentRouteMemoryWritersMergeTheirUpdates()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"mahjong-route-race-{Guid.NewGuid():N}.json");
+        try
+        {
+            Rectangle area = new(0, 0, 800, 800);
+            Task[] writers = Enumerable.Range(0, 2).Select(index => Task.Run(() =>
+            {
+                float[] pattern = new float[22 * 28 * 3];
+                Face first = MakeFace(40 + index * 260, FaceKind.Regular, true, pattern);
+                Face second = MakeFace(140 + index * 260, FaceKind.Regular, true, pattern);
+                var board = new BoardView(Theme.Tranquility, [first, second], 40);
+                var memory = new DeadEndMemory(path);
+                string state = memory.ObserveState(board, area, GameMode.DailyClassic);
+                Assert.True(memory.RecordFailedChoice(state,
+                    new Move(first, second, .04, false, 1), board, area, GameMode.DailyClassic));
+            })).ToArray();
+            await Task.WhenAll(writers);
+
+            var merged = DeadEndMemory.Load(path);
+            Assert.Equal(2, merged.ObservedStateCount);
+            Assert.Equal(2, merged.RecordedSearchCheckpointCount);
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void RouteMemoryFileIsolatedByChallengeAndMode()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), "mahjong-route-scope");
+        string first = GameNavigator.RouteMemoryFile(directory,
+            "2026-11-10-DailyClassic-expert", GameMode.DailyClassic);
+        string secondDate = GameNavigator.RouteMemoryFile(directory,
+            "2026-11-11-DailyClassic-expert", GameMode.DailyClassic);
+        string secondMode = GameNavigator.RouteMemoryFile(directory,
+            "2026-11-10-LightningTiles-expert", GameMode.LightningTiles);
+
+        Assert.NotEqual(first, secondDate);
+        Assert.NotEqual(first, secondMode);
+        Assert.StartsWith(directory, first, StringComparison.OrdinalIgnoreCase);
+        Assert.EndsWith(".json", first, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void RouteMemoryRetriesAConcurrentWriteFailureAndLogsRecovery()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"mahjong-route-retry-{Guid.NewGuid():N}.json");
+        var logs = new List<string>();
+        try
+        {
+            int injectedFailures = 0;
+            var memory = new DeadEndMemory(path, logs.Add, attempt =>
+            {
+                if (attempt < 2)
+                {
+                    injectedFailures++;
+                    return new IOException("simulated sharing violation");
+                }
+                return null;
+            });
+            var board = new BoardView(Theme.Tranquility,
+                [MakeFace(40, FaceKind.Regular, true, [])], 40);
+
+            memory.ObserveState(board, new Rectangle(0, 0, 500, 500), GameMode.DailyClassic);
+
+            Assert.Equal(2, injectedFailures);
+            Assert.True(File.Exists(path));
+            Assert.Contains(logs, line => line.Contains("write retry 1", StringComparison.Ordinal));
+            Assert.Contains(logs, line => line.Contains("write recovered", StringComparison.Ordinal));
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void RouteMemoryCleanupRemovesStaleJsonAndTemporaryFiles()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), $"mahjong-route-clean-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(directory);
+        string old = Path.Combine(directory, "old.json");
+        string fresh = Path.Combine(directory, "fresh.json");
+        string temporary = Path.Combine(directory, "failed.tmp");
+        try
+        {
+            File.WriteAllText(old, "{}");
+            File.WriteAllText(fresh, "{}");
+            File.WriteAllText(temporary, "partial");
+            DateTime oldTime = DateTime.UtcNow - TimeSpan.FromDays(3);
+            File.SetLastWriteTimeUtc(old, oldTime);
+            File.SetLastWriteTimeUtc(temporary, oldTime);
+            var logs = new List<string>();
+
+            int removed = DeadEndMemory.CleanupRouteMemory(directory,
+                TimeSpan.FromDays(1), maxFiles: 10, logger: logs.Add);
+
+            Assert.Equal(2, removed);
+            Assert.False(File.Exists(old));
+            Assert.False(File.Exists(temporary));
+            Assert.True(File.Exists(fresh));
+            Assert.Contains(logs, line => line.Contains("removed 2", StringComparison.Ordinal));
+            Assert.True(DeadEndMemory.DeleteRouteMemoryFile(fresh, logs.Add));
+            Assert.False(File.Exists(fresh));
+        }
+        finally
+        {
+            if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void DeadEndRecordsTheNearestBranchWithAnUntriedAlternative()
+    {
+        var hud = new Hud(GameMode.DailyClassic, 10, 2, null, null, null, new Rectangle(0, 0, 600, 600), 0);
+        Face first = MakeFace(40, FaceKind.Regular, true, []);
+        Face second = MakeFace(140, FaceKind.Regular, true, []);
+        Face alternateFace = MakeFace(240, FaceKind.Regular, true, []);
+        Face otherFirst = MakeFace(340, FaceKind.Regular, true, []);
+        Face otherSecond = MakeFace(440, FaceKind.Regular, true, []);
+        var failed = new Move(first, second, .04, false, 2);
+        var alternate = new Move(first, alternateFace, .04, false, 1);
+        var independent = new Move(otherFirst, otherSecond, .04, false, 4);
+        var branch = new GamePlayer.Branch(hud, [independent, failed, alternate], 40)
+        {
+            StateKey = "daily-state",
+            BoardArea = hud.Board
+        };
+        branch.RecordAttempt(failed);
+        var child = new GamePlayer.Branch(hud, [], 40)
+        {
+            StateKey = "child-state",
+            BoardArea = hud.Board
+        };
+        var history = new Stack<GamePlayer.Branch>();
+        history.Push(branch);
+        history.Push(child);
+        var memory = new DeadEndMemory();
+
+        Assert.Same(failed, GamePlayer.RecordNearestFailedChoice(memory, history));
+        Move[] reordered = memory.OrderAfterReopening("daily-state",
+            [failed, independent, alternate],
+            new BoardView(Theme.Tranquility, [], 40), hud.Board, GameMode.DailyClassic);
+        Assert.Equal((alternate.A, alternate.B), (reordered[0].A, reordered[0].B));
+    }
+
+    [Fact]
+    public void DeadEndRecordsSeveralAncestorFrontierChoices()
+    {
+        var hud = new Hud(GameMode.DailyClassic, 10, 2, null, null, null, new Rectangle(0, 0, 600, 600), 0);
+        Face first = MakeFace(40, FaceKind.Regular, true, []);
+        Face second = MakeFace(140, FaceKind.Regular, true, []);
+        Face third = MakeFace(240, FaceKind.Regular, true, []);
+        Face fourth = MakeFace(340, FaceKind.Regular, true, []);
+        Face fifth = MakeFace(440, FaceKind.Regular, true, []);
+        var firstTaken = new Move(first, second, .04, false, 2);
+        var firstAlternate = new Move(first, third, .04, false, 1);
+        var secondTaken = new Move(fourth, fifth, .04, false, 2);
+        var secondAlternate = new Move(fourth, third, .04, false, 1);
+        var older = new GamePlayer.Branch(hud, [firstTaken, firstAlternate], 40)
+        {
+            StateKey = "older-state", BoardArea = hud.Board
+        };
+        older.RecordAttempt(firstTaken);
+        var newer = new GamePlayer.Branch(hud, [secondTaken, secondAlternate], 40)
+        {
+            StateKey = "newer-state", BoardArea = hud.Board
+        };
+        newer.RecordAttempt(secondTaken);
+        var child = new GamePlayer.Branch(hud, [], 40);
+        var history = new Stack<GamePlayer.Branch>();
+        history.Push(older);
+        history.Push(newer);
+        history.Push(child);
+        var memory = new DeadEndMemory();
+
+        IReadOnlyList<Move> recorded = GamePlayer.RecordFailedFrontier(memory, history, maxChoices: 2);
+
+        Assert.Equal(2, recorded.Count);
+        Assert.Same(secondTaken, recorded[0]);
+        Assert.Same(firstTaken, recorded[1]);
+    }
+
+    [Fact]
+    public void UnverifiedBoardsUseTheBoundedRestartBudget()
+    {
+        Assert.True(GamePlayer.ShouldRestartAfterUnverified(true, 12, 0, 2));
+        Assert.False(GamePlayer.ShouldRestartAfterUnverified(false, 12, 0, 2));
+        Assert.False(GamePlayer.ShouldRestartAfterUnverified(true, 12, 2, 2));
+        Assert.False(GamePlayer.ShouldRestartAfterUnverified(true, 0, 0, 2));
+    }
+
+    [Fact]
+    public void BranchDefersUncertainPairsUntilReliablePairsAreExhausted()
+    {
+        var hud = new Hud(GameMode.DailyClassic, 10, 2, null, null, null, Rectangle.Empty, 0);
+        Face first = MakeFace(40, FaceKind.Regular, true, []);
+        Face second = MakeFace(140, FaceKind.Regular, true, []);
+        Face third = MakeFace(240, FaceKind.Regular, true, []);
+        var reliable = new Move(first, second, .04, false, 2);
+        var uncertain = new Move(first, third, .32, false, 1, Uncertain: true);
+        var branch = new GamePlayer.Branch(hud, [uncertain, reliable], 40);
+
+        Assert.Same(reliable, branch.Next(allowUncertain: false));
+        branch.RecordAttempt(reliable);
+        Assert.Null(branch.Next(allowUncertain: false));
+        Assert.Same(uncertain, branch.Next(allowUncertain: true));
+    }
+
+    [Fact]
+    public void RecoveryPenalizesMovesThatStrandTheOnlyPartnerOfAnotherFace()
+    {
+        Face a = MakeFace(40, FaceKind.Regular, true, []);
+        Face b = MakeFace(140, FaceKind.Regular, true, []);
+        Face c = MakeFace(240, FaceKind.Regular, true, []);
+        Face d = MakeFace(340, FaceKind.Regular, true, []);
+        var safe = new Move(a, b, .04, false, 0);
+        var risky = new Move(a, c, .04, false, 0);
+        var continuation = new Move(c, d, .04, false, 0);
+        var moves = new List<Move> { risky, safe, continuation };
+
+        MovePlanner.PenalizeStrandedPartners(moves, [a, b, c, d], recovery: true);
+
+        Assert.True(moves[0].Opens < moves[1].Opens);
+    }
+
+    [Fact]
+    public void HintsAreUsedOnlyAfterReliableCandidatesAreGone()
+    {
+        Assert.True(GamePlayer.ShouldUseHint(true, false, false, true));
+        Assert.False(GamePlayer.ShouldUseHint(true, false, true, true));
+        Assert.False(GamePlayer.ShouldUseHint(true, true, false, true));
+        Assert.False(GamePlayer.ShouldUseHint(true, false, false, false));
+    }
+
+    [Fact]
+    public void SearchRouteCheckpointSurvivesReloadAndFindsItsNextMove()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"mahjong-route-checkpoint-{Guid.NewGuid():N}.json");
+        try
+        {
+            float[] pattern = new float[22 * 28 * 3];
+            Face first = MakeFace(40, FaceKind.Regular, true, pattern);
+            Face second = MakeFace(140, FaceKind.Regular, true, pattern);
+            Face alternate = MakeFace(240, FaceKind.Regular, true, pattern);
+            var board = new BoardView(Theme.Tranquility, [first, second, alternate], 40);
+            Rectangle area = new(0, 0, 600, 600);
+            var memory = new DeadEndMemory(path);
+            string state = memory.ObserveState(board, area, GameMode.DailyClassic);
+            var expected = new Move(first, second, .04, false, 1);
+            string edge = memory.EdgeKeyFor(state, expected, board.TileWidth, area, GameMode.DailyClassic);
+            memory.SaveSearchRoute([edge]);
+
+            var reloaded = DeadEndMemory.Load(path);
+            Move? found = reloaded.FindCheckpointMove(0, state,
+                [new Move(first, alternate, .04, false, 1), expected],
+                board, area, GameMode.DailyClassic);
+
+            Assert.Equal(1, reloaded.SearchRouteCount);
+            Assert.Same(expected, found);
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void KeepsSimilarConflictingNamesAsALastResortPair()
+    {
+        var pattern = new float[22 * 28 * 3];
+        var alternate = new float[pattern.Length];
+        for (int y = 3; y < 25; y++)
+        for (int x = 4; x < 18; x++)
+        {
+            int i = (y * 22 + x) * 3;
+            pattern[i] = alternate[i] = -140;
+            if (x >= 12) alternate[i + 1] = -168;
+        }
+        var first = MakeFace(40, FaceKind.Regular, true, pattern) with { Name = "五萬" };
+        var second = MakeFace(140, FaceKind.Regular, true, alternate) with { Name = "六萬" };
+
+        Move[] moves = MovePlanner.Find(new BoardView(Theme.Tranquility, [first, second], 40), GameMode.DailyClassic, default);
+
+        Assert.Single(moves);
+        Assert.True(moves[0].Uncertain);
+    }
+
+    [Fact]
+    public void KeepsAVisiblePairWhoseOtherFaceWasMarkedBlockedForLastResort()
+    {
+        var pattern = new float[22 * 28 * 3];
+        var blocked = MakeFace(40, FaceKind.Regular, false, pattern) with { Name = "六萬" };
+        var visible = MakeFace(140, FaceKind.Regular, true, pattern) with { Name = "六萬" };
+
+        Move[] moves = MovePlanner.Find(new BoardView(Theme.Tranquility, [blocked, visible], 40), GameMode.DailyClassic, default, recovery: true);
+
+        Assert.Single(moves);
+        Assert.True(moves[0].Uncertain);
+    }
+
+    [Fact]
     public void EvictsRejectedPairWhenNearbyMoveUnblocksIt()
     {
         Point rejectedA = new(669, 578), rejectedB = new(1104, 643);
@@ -888,6 +1520,12 @@ public sealed class GameTests
         Assert.NotEmpty(quadMoves);
         Assert.True(quadMoves[0].First.Bounds.Y == 100 && quadMoves[0].Second.Bounds.Y == 100);
 
+        Move[] recoveryMoves = MovePlanner.Find(
+            new BoardView(Theme.Tranquility, [isoA, isoB, q1, q2, q3, q4], 40),
+            GameMode.DailyClassic, default, recovery: true);
+        Assert.NotEmpty(recoveryMoves);
+        Assert.Equal((isoA.Center, isoB.Center), (recoveryMoves[0].A, recoveryMoves[0].B));
+
         // Long-row peeling: pair at the end of a 4-tile blocked chain beats an isolated pair.
         Face rowEndA = new(new Rectangle(40, 200, 40, 54), FaceKind.Regular, true, patQuad, 100);
         Face b1 = new(new Rectangle(80, 200, 40, 54), FaceKind.Regular, false, patIso, 100);
@@ -990,7 +1628,7 @@ public sealed class GameTests
     }
 
     [Fact]
-    public void StandardTileLimitRejectsWeakFalsePositiveUnlessRecovery()
+    public void StandardTileLimitKeepsAWeakCandidateForLastResort()
     {
         float[] patA = new float[22 * 28 * 3];
         float[] patB = new float[patA.Length];
@@ -1006,9 +1644,15 @@ public sealed class GameTests
 
         Face a = MakeFace(40, FaceKind.Regular, true, patA);
         Face b = MakeFace(140, FaceKind.Regular, true, patB);
-        var board = new BoardView(Theme.Tranquility, [a, b], 40);
-        Assert.Empty(MovePlanner.Find(board, GameMode.DailyClassic, default, recovery: false));
-        Assert.Single(MovePlanner.Find(board, GameMode.DailyClassic, default, recovery: true));
+        Face trusted = MakeFace(240, FaceKind.Regular, true, patA);
+        var board = new BoardView(Theme.Tranquility, [a, b, trusted], 40);
+        Move[] normal = MovePlanner.Find(board, GameMode.DailyClassic, default, recovery: false);
+        Move[] recovery = MovePlanner.Find(board, GameMode.DailyClassic, default, recovery: true);
+        Assert.Equal((a.Center, trusted.Center), (normal[0].A, normal[0].B));
+        Assert.False(normal[0].Uncertain);
+        Assert.Contains(normal, move => move.Uncertain);
+        Assert.Equal((a.Center, trusted.Center), (recovery[0].A, recovery[0].B));
+        Assert.False(recovery[0].Uncertain);
     }
 
     [Fact]
@@ -1319,6 +1963,9 @@ public sealed class GameTests
             // Empty dark-blue board background hole (no white corner digits) -> must NOT match as lightning.
             using var blueBg = new SolidBrush(Color.FromArgb(30, 52, 92));
             g.FillRectangle(blueBg, 40, 160, 64, 86);
+            // A neighboring face can add white pixels in the countdown corner of a gap.
+            g.FillRectangle(blueBg, 160, 160, 64, 86);
+            g.FillRectangle(Brushes.White, 164, 164, 16, 12);
 
             // Regular white tile with a green bamboo spot at bottom -> must NOT match as lightning.
             using var whiteFace = new SolidBrush(Color.FromArgb(230, 230, 230));
@@ -1336,6 +1983,7 @@ public sealed class GameTests
         Assert.InRange(hue, 90, 110);
         Assert.Equal(greenCounter, LightningReader.ReadTile(img, ltRect, counters, reader, default));
         Assert.Null(LightningReader.ReadTile(img, bgHoleRect, [blueCounter, greenCounter], reader, default));
+        Assert.Null(LightningReader.ReadTile(img, new Rectangle(160, 160, 64, 86), [blueCounter], reader, default));
         Assert.Null(LightningReader.ReadTile(img, regRect, counters, reader, default));
     }
 
@@ -1696,6 +2344,62 @@ public sealed class GameTests
         Move[] replanned = MovePlanner.Find(rolledBackBoard, GameMode.DailyClassic, default, deadEnds: memory, boardArea: boardArea);
         Assert.Equal(2, replanned.Length);
         Assert.Equal((e1.Center, e2.Center), (replanned[0].A, replanned[0].B));
+    }
+
+    [Fact]
+    public void DeadEndRecordsVisibleSingletonAsAHighPriorityRetryTarget()
+    {
+        var boardArea = new Rectangle(0, 0, 600, 600);
+        float[] pattern = new float[22 * 28 * 3];
+        var singleton = new Face(new Rectangle(80, 300, 40, 54), FaceKind.Regular, true, pattern, 150);
+        var flowerA = new Face(new Rectangle(220, 300, 40, 54), FaceKind.Green, true, pattern, 150);
+        var flowerB = new Face(new Rectangle(360, 300, 40, 54), FaceKind.Green, true, pattern, 150);
+        var board = new BoardView(Theme.Tranquility, [singleton, flowerA, flowerB], 40);
+        var memory = new DeadEndMemory();
+
+        memory.RecordDeadEnd(board, boardArea, GameMode.DailyClassic);
+
+        Assert.True(memory.ScoreTile(singleton, board, boardArea)
+            > memory.ScoreTile(flowerA, board, boardArea));
+    }
+
+    [Fact]
+    public void DeadEndHoldsMatchingPairForUnmatchedSingletonUntilItsSlotIsUnlocked()
+    {
+        var boardArea = new Rectangle(0, 0, 800, 800);
+        float[] heldPattern = new float[22 * 28 * 3];
+        for (int y = 3; y < 25; y++)
+        for (int x = 4; x < 18; x++)
+        {
+            int i = (y * 22 + x) * 3;
+            heldPattern[i] = -140;
+            heldPattern[i + 1] = -120;
+            heldPattern[i + 2] = -100;
+        }
+
+        var singleton = new Face(new Rectangle(700, 650, 40, 54), FaceKind.Regular, true, heldPattern, 150);
+        var flowerA = new Face(new Rectangle(160, 160, 40, 54), FaceKind.Green, true, heldPattern, 150);
+        var flowerB = new Face(new Rectangle(300, 160, 40, 54), FaceKind.Green, true, heldPattern, 150);
+        var deadEnd = new BoardView(Theme.Tranquility, [singleton, flowerA, flowerB], 40);
+        var memory = new DeadEndMemory();
+        memory.RecordDeadEnd(deadEnd, boardArea, GameMode.DailyClassic);
+
+        var heldA = new Face(new Rectangle(120, 500, 40, 54), FaceKind.Regular, true, heldPattern, 150);
+        var heldB = new Face(new Rectangle(260, 500, 40, 54), FaceKind.Regular, true, heldPattern, 150);
+        var otherA = new Face(new Rectangle(120, 620, 40, 54), FaceKind.Green, true, heldPattern, 150);
+        var otherB = new Face(new Rectangle(260, 620, 40, 54), FaceKind.Green, true, heldPattern, 150);
+        Move[] moves = MovePlanner.Find(new BoardView(Theme.Tranquility,
+            [heldA, heldB, otherA, otherB], 40), GameMode.DailyClassic, default,
+            recovery: true, deadEnds: memory, boardArea: boardArea);
+
+        int heldScore = memory.ScoreMove(new Move(heldA, heldB, 0, false, 0),
+            new BoardView(Theme.Tranquility, [heldA, heldB], 40), boardArea);
+        int otherScore = memory.ScoreMove(new Move(otherA, otherB, 0, true, 0),
+            new BoardView(Theme.Tranquility, [otherA, otherB], 40), boardArea);
+        Assert.True(heldScore < -400);
+        Assert.True(heldScore < otherScore);
+        Assert.Equal(2, moves.Length);
+        Assert.Equal((otherA.Center, otherB.Center), (moves[0].A, moves[0].B));
     }
 
     [Fact]
@@ -2257,6 +2961,300 @@ public sealed class GameTests
         Face gold = Assert.Single(board.Faces, face => face.Kind == FaceKind.Lightning);
         Assert.Equal(19, gold.Lightning?.MovesLeft);
         Assert.Equal(42, gold.Lightning?.Hue);
+    }
+
+    [Fact]
+    public void WildcardPairWithHigherScoreOutranksPenalizedRegularPair()
+    {
+        var boardArea = new Rectangle(0, 0, 800, 800);
+        float[] pat = new float[22 * 28 * 3];
+        for (int i = 0; i < 300; i += 3) pat[i] = -140;
+
+        // Dead end left a singleton 二萬 at (700, 650).
+        var deadSingleton = new Face(new Rectangle(700, 650, 40, 54), FaceKind.Regular, true, pat, 150) { Name = "二萬", NameScore = .95f };
+        var memory = new DeadEndMemory();
+        memory.RecordDeadEnd(new BoardView(Theme.Tranquility, [deadSingleton], 40), boardArea, GameMode.DailyClassic);
+
+        // Retry board has named 二萬 pair (distance 0.04) and flower pair (distance 0.09).
+        var wanA = new Face(new Rectangle(120, 400, 40, 54), FaceKind.Regular, true, pat, 150) { Name = "二萬", NameScore = .95f };
+        var wanB = new Face(new Rectangle(260, 400, 40, 54), FaceKind.Regular, true, pat, 150) { Name = "二萬", NameScore = .95f };
+        var flowerA = new Face(new Rectangle(120, 560, 40, 54), FaceKind.Green, true, pat, 150) { Name = "菊", NameScore = .95f };
+        var flowerB = new Face(new Rectangle(260, 560, 40, 54), FaceKind.Green, true, pat, 150) { Name = "梅", NameScore = .95f };
+
+        Move[] moves = MovePlanner.Find(
+            new BoardView(Theme.Tranquility, [wanA, wanB, flowerA, flowerB], 40),
+            GameMode.DailyClassic, default, recovery: true, deadEnds: memory, boardArea: boardArea);
+
+        Assert.Equal(2, moves.Length);
+        Assert.Equal((flowerA.Center, flowerB.Center), (moves[0].A, moves[0].B));
+    }
+
+    [Fact]
+    public void OrderRecordedRoutesDoesNotPreferOldConfirmedDeadEndMoveOverUntriedMove()
+    {
+        var boardArea = new Rectangle(0, 0, 600, 600);
+        var a1 = MakeFace(40, FaceKind.Regular, true, []) with { Name = "一筒", NameScore = .9f };
+        var a2 = MakeFace(140, FaceKind.Regular, true, []) with { Name = "一筒", NameScore = .9f };
+        var b1 = MakeFace(240, FaceKind.Regular, true, []) with { Name = "二筒", NameScore = .9f };
+        var b2 = MakeFace(340, FaceKind.Regular, true, []) with { Name = "二筒", NameScore = .9f };
+        var board = new BoardView(Theme.Tranquility, [a1, a2, b1, b2], 40);
+        var oldMove = new Move(a1, a2, .04, false, 10);
+        var untriedMove = new Move(b1, b2, .04, false, 20);
+
+        var memory = new DeadEndMemory();
+        string state = memory.ObserveState(board, boardArea, GameMode.DailyClassic);
+        memory.RecordMoveOutcome(state, oldMove, board, boardArea, confirmed: true, GameMode.DailyClassic);
+
+        // Passing [untriedMove, oldMove] must keep untriedMove first (confirmedEdges must not boost oldMove).
+        Move[] ordered = memory.OrderRecordedRoutes(state, [untriedMove, oldMove], board, boardArea, GameMode.DailyClassic);
+        Assert.Equal((untriedMove.A, untriedMove.B), (ordered[0].A, ordered[0].B));
+
+        // Recording oldMove as a failedChoice must push it behind untriedMove even if passed first.
+        memory.RecordFailedChoice(state, oldMove, board, boardArea, GameMode.DailyClassic);
+        Move[] afterFail = memory.OrderRecordedRoutes(state, [oldMove, untriedMove], board, boardArea, GameMode.DailyClassic);
+        Assert.Equal((untriedMove.A, untriedMove.B), (afterFail[0].A, afterFail[0].B));
+    }
+
+    [Fact]
+    public void OrderAfterReopeningDemotesFailedChoiceEvenWithoutSharedSlotAlternative()
+    {
+        var boardArea = new Rectangle(0, 0, 600, 600);
+        var wanA = MakeFace(40, FaceKind.Regular, true, []) with { Name = "二萬", NameScore = .95f };
+        var wanB = MakeFace(140, FaceKind.Regular, true, []) with { Name = "二萬", NameScore = .95f };
+        var flwA = MakeFace(240, FaceKind.Green, true, []);
+        var flwB = MakeFace(340, FaceKind.Green, true, []);
+        var board = new BoardView(Theme.Tranquility, [wanA, wanB, flwA, flwB], 40);
+        var failedWan = new Move(wanA, wanB, .04, false, 100);
+        var flowerMove = new Move(flwA, flwB, .09, false, 10);
+
+        var memory = new DeadEndMemory();
+        string state = memory.ObserveState(board, boardArea, GameMode.DailyClassic);
+        memory.RecordFailedChoice(state, failedWan, board, boardArea, GameMode.DailyClassic);
+
+        Move[] reordered = memory.OrderAfterReopening(state, [failedWan, flowerMove], board, boardArea, GameMode.DailyClassic);
+        Assert.Equal((flowerMove.A, flowerMove.B), (reordered[0].A, reordered[0].B));
+        Assert.Equal((failedWan.A, failedWan.B), (reordered[1].A, reordered[1].B));
+    }
+
+    [Fact]
+    public void StateKeyIgnoresPixelNoiseOnNamedRegularAndWildcardTiles()
+    {
+        var area = new Rectangle(0, 0, 600, 600);
+        float[] patA = new float[22 * 28 * 3];
+        float[] patB = new float[22 * 28 * 3];
+        for (int i = 0; i < patB.Length; i += 3) patB[i] = -120;
+
+        var boardA = new BoardView(Theme.Tranquility,
+        [
+            MakeFace(40, FaceKind.Regular, true, patA) with { Name = "北", NameScore = .92f },
+            MakeFace(140, FaceKind.Green, true, patA),
+            MakeFace(240, FaceKind.Amber, true, patA)
+        ], 40);
+        var boardB = new BoardView(Theme.Tranquility,
+        [
+            MakeFace(40, FaceKind.Regular, true, patB) with { Name = "北", NameScore = .88f },
+            MakeFace(140, FaceKind.Green, true, patB),
+            MakeFace(240, FaceKind.Amber, true, patB)
+        ], 40);
+
+        var memory = new DeadEndMemory();
+        Assert.Equal(
+            memory.ObserveState(boardA, area, GameMode.DailyClassic),
+            memory.ObserveState(boardB, area, GameMode.DailyClassic));
+    }
+
+    [Fact]
+    public void DeadEndBacktrackingPropagatesPastExhaustedBranchesToEarlierPivot()
+    {
+        var area = new Rectangle(0, 0, 800, 800);
+        var hud = new Hud(GameMode.DailyClassic, 12, 2, null, null, null, area, 0);
+        var a1 = MakeFace(40, FaceKind.Regular, true, []) with { Name = "一筒", NameScore = .9f };
+        var a2 = MakeFace(120, FaceKind.Regular, true, []) with { Name = "一筒", NameScore = .9f };
+        var b1 = MakeFace(200, FaceKind.Regular, true, []) with { Name = "二萬", NameScore = .9f };
+        var b2 = MakeFace(280, FaceKind.Regular, true, []) with { Name = "二萬", NameScore = .9f };
+        var c1 = MakeFace(360, FaceKind.Green, true, []);
+        var c2 = MakeFace(440, FaceKind.Green, true, []);
+        var d1 = MakeFace(520, FaceKind.Regular, true, []) with { Name = "三筒", NameScore = .9f };
+        var d2 = MakeFace(600, FaceKind.Regular, true, []) with { Name = "三筒", NameScore = .9f };
+
+        var rootMove = new Move(a1, a2, .04, false, 10);
+        var pivotTaken = new Move(b1, b2, .04, false, 10);
+        var pivotAlt = new Move(c1, c2, .09, false, 5); // Non-SharesSlot alternative!
+        var forcedTail = new Move(d1, d2, .04, false, 5); // Only candidate -> exhausted after trying!
+
+        var root = new GamePlayer.Branch(hud, [rootMove], 40) { StateKey = "s0", BoardArea = area };
+        root.RecordAttempt(rootMove);
+        var pivot = new GamePlayer.Branch(hud, [pivotTaken, pivotAlt], 40) { StateKey = "s1", BoardArea = area };
+        pivot.RecordAttempt(pivotTaken);
+        var tail = new GamePlayer.Branch(hud, [forcedTail], 40) { StateKey = "s2", BoardArea = area };
+        tail.RecordAttempt(forcedTail);
+        var deadLeaf = new GamePlayer.Branch(hud, [], 40) { StateKey = "s3", BoardArea = area };
+
+        var history = new Stack<GamePlayer.Branch>();
+        history.Push(root);
+        history.Push(pivot);
+        history.Push(tail);
+        history.Push(deadLeaf);
+
+        var memory = new DeadEndMemory();
+        var recorded = GamePlayer.RecordFailedFrontier(memory, history, maxChoices: 1);
+
+        // Propagation must pass through exhausted tail (s2) to mark pivotTaken at s1 too!
+        Assert.True(memory.IsStateExhausted("s3"));
+        Assert.True(memory.IsStateExhausted("s2"));
+        Assert.False(memory.IsStateExhausted("s1"));
+        Assert.True(memory.IsFailedChoice("s1", pivotTaken, 40, area, GameMode.DailyClassic));
+        Assert.Contains(pivotTaken, recorded);
+        // SearchRoute should only keep the prefix before pivot (s0 -> rootMove), NOT pivotTaken or forcedTail.
+        Assert.Equal(1, memory.SearchRouteCount);
+    }
+
+    [Fact]
+    public void OfflineDealSolverSolvesVerticalTwinDeadlockAfterFirstPassDeadEnd()
+    {
+        // Reproduce the exact 2026-12-19 DailyClassic vertical-twin trap:
+        // - Early free pair: 二萬_A (100,200) and 二萬_B (200,200)
+        // - Free 東_1 (100,400)
+        // - Bottom-right stack: flower_1 (500,400) covers 二萬_C (502,402), and flower_2 (600,400) is free.
+        // - Hidden underneath 二萬_C (unrevealed on Pass 1!): 二萬_D (504,404) and 東_2 (504,412)
+        // On Pass 1, solver takes 二萬_A + 二萬_B early, then flower_1 + flower_2 -> reveals 二萬_C,
+        // hits dead end with 二萬_C and 東_1 stranded (二萬_D and 東_2 are still hidden!).
+        var area = new Rectangle(0, 0, 800, 600);
+        const int tw = 40, th = 54;
+        Face Tile(int x, int y, FaceKind kind, string? name, bool avail = true, double shape = 190)
+            => new(new Rectangle(x, y, tw, th), kind, avail, [], shape) { Name = name, NameScore = name is null ? 0f : .95f };
+
+        var wanA = Tile(100, 200, FaceKind.Regular, "二萬");
+        var wanB = Tile(200, 200, FaceKind.Regular, "二萬");
+        var east1 = Tile(100, 400, FaceKind.Regular, "東");
+        var flw1 = Tile(500, 400, FaceKind.Green, null);
+        var flw2 = Tile(620, 400, FaceKind.Green, null);
+        var wanC = Tile(502, 402, FaceKind.Regular, "二萬");
+        var wanD = Tile(504, 404, FaceKind.Regular, "二萬");
+        var east2 = Tile(506, 408, FaceKind.Regular, "東");
+
+        var model = new KnownBoardModel();
+        var pass1 = model.StartRun();
+
+        // Pass 1, Step 0: initial visible board (wanC, wanD, east2 hidden under flw1/wanC).
+        var initBoard = new BoardView(Theme.Tranquility, [wanA, wanB, east1, flw1, flw2], tw);
+        pass1.ObserveBoard(initBoard, area, GameMode.DailyClassic);
+
+        // Pass 1, Move 1: mistakenly eliminate wanA + wanB.
+        pass1.RecordConfirmedMove(new Move(wanA, wanB, .04, false, 0), initBoard, area);
+        var afterWan = new BoardView(Theme.Tranquility, [east1, flw1, flw2], tw);
+        pass1.ObserveBoard(afterWan, area, GameMode.DailyClassic);
+
+        // Pass 1, Move 2: eliminate flw1 + flw2 -> uncovers wanC!
+        pass1.RecordConfirmedMove(new Move(flw1, flw2, .09, false, 0), afterWan, area);
+        var deadBoard = new BoardView(Theme.Tranquility, [east1, wanC], tw);
+        pass1.ObserveBoard(deadBoard, area, GameMode.DailyClassic);
+
+        // Pass 1 hits dead end with east1 and wanC stranded (wanD and east2 still hidden!).
+        pass1.MarkDeadEnd(deadBoard, area);
+
+        // Pass 2: restart from initial board. Even BEFORE wanD & east2 are known,
+        // OfflineDealSolver must refuse to pair wanA+wanB, clear flw1+flw2 first, and pair wanC!
+        var pass2 = model.StartRun();
+        pass2.ObserveBoard(initBoard, area, GameMode.DailyClassic);
+        OfflinePlan? plan = OfflineDealSolver.Solve(model, pass2.BuildRemovedMask(), GameMode.DailyClassic);
+
+        Assert.NotNull(plan);
+        Assert.True(plan!.UnlockedAllDeadEnds);
+        Assert.True(plan.Steps.Length >= 2);
+        // First step MUST clear the flowers to uncover wanC, NOT consume wanA+wanB!
+        var firstTileA = model.Tiles[plan.Steps[0].FirstId];
+        var firstTileB = model.Tiles[plan.Steps[0].SecondId];
+        Assert.Equal(FaceKind.Green, firstTileA.Kind);
+        Assert.Equal(FaceKind.Green, firstTileB.Kind);
+
+        // Second step MUST clear wanC (paired with wanA or wanB).
+        var secondTileA = model.Tiles[plan.Steps[1].FirstId];
+        var secondTileB = model.Tiles[plan.Steps[1].SecondId];
+        Assert.Equal("二萬", secondTileA.Name);
+        Assert.Equal("二萬", secondTileB.Name);
+        Assert.True(secondTileA.WasDeadEndTile || secondTileB.WasDeadEndTile);
+
+        // Now execute those two steps on Pass 2 -> wanD and east2 are revealed underneath wanC!
+        pass2.RecordConfirmedMove(new Move(flw1, flw2, .09, false, 0), initBoard, area);
+        var pass2Mid = new BoardView(Theme.Tranquility, [wanA, wanB, east1, wanC], tw);
+        pass2.ObserveBoard(pass2Mid, area, GameMode.DailyClassic);
+        pass2.RecordConfirmedMove(new Move(wanA, wanC, .04, false, 0), pass2Mid, area);
+        var pass2Revealed = new BoardView(Theme.Tranquility, [wanB, east1, wanD, east2], tw);
+        pass2.ObserveBoard(pass2Revealed, area, GameMode.DailyClassic);
+
+        // Re-solve with the revealed hidden tiles -> must find a 100% FullClear!
+        OfflinePlan? finishPlan = OfflineDealSolver.Solve(model, pass2.BuildRemovedMask(), GameMode.DailyClassic);
+        Assert.NotNull(finishPlan);
+        Assert.True(finishPlan!.FullClear);
+        Assert.Equal(2, finishPlan.Steps.Length);
+    }
+
+    [Fact]
+    public void KnownBoardModelSurvivesDeadEndMemoryReloadAndResetsOnDifferentDeal()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"mahjong-model-{Guid.NewGuid():N}.json");
+        try
+        {
+            var area = new Rectangle(0, 0, 800, 600);
+            const int tw = 40, th = 54;
+            Face[] dealA = Enumerable.Range(0, 8)
+                .Select(i => new Face(new Rectangle(60 + i * 70, 200, tw, th), FaceKind.Regular, true, [], 190)
+                {
+                    Name = i < 4 ? "一筒" : "二筒",
+                    NameScore = .95f
+                }).ToArray();
+
+            var memory = new DeadEndMemory(path);
+            var run = memory.BoardModel.StartRun();
+            run.ObserveBoard(new BoardView(Theme.Tranquility, dealA, tw), area, GameMode.DailyClassic);
+            run.MarkDeadEnd(new BoardView(Theme.Tranquility, [dealA[0]], tw), area);
+            memory.Save();
+
+            var reloaded = DeadEndMemory.Load(path);
+            Assert.True(reloaded.HasBoardModel);
+            Assert.Equal(8, reloaded.BoardModel.Tiles.Count);
+            Assert.Equal(1, reloaded.BoardModel.DeadEndCount);
+            Assert.Contains(reloaded.BoardModel.Tiles, t => t.WasDeadEndTile);
+
+            // Observing a completely different initial deal resets the model automatically.
+            Face[] dealB = Enumerable.Range(0, 8)
+                .Select(i => new Face(new Rectangle(60 + i * 70, 420, tw, th), FaceKind.Green, true, [], 190))
+                .ToArray();
+            var newRun = reloaded.BoardModel.StartRun();
+            newRun.ObserveBoard(new BoardView(Theme.Tranquility, dealB, tw), area, GameMode.DailyClassic);
+            Assert.Equal(0, reloaded.BoardModel.DeadEndCount);
+            Assert.All(reloaded.BoardModel.Tiles, t => Assert.Equal(FaceKind.Green, t.Kind));
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void ContinueWarningIsOnlyAllowedInLightningModeAndNeverOnDeadEndCard()
+    {
+        Assert.True(GamePlayer.ShouldContinueWarning(GameMode.LightningTiles, looksLikeNoMovesPanel: true, confirmedDeadEnd: false));
+        Assert.False(GamePlayer.ShouldContinueWarning(GameMode.LightningTiles, looksLikeNoMovesPanel: true, confirmedDeadEnd: true));
+        Assert.False(GamePlayer.ShouldContinueWarning(GameMode.LightningTiles, looksLikeNoMovesPanel: false, confirmedDeadEnd: false));
+        Assert.False(GamePlayer.ShouldContinueWarning(GameMode.DailyClassic, looksLikeNoMovesPanel: true, confirmedDeadEnd: false));
+        Assert.False(GamePlayer.ShouldContinueWarning(GameMode.Classic, looksLikeNoMovesPanel: true, confirmedDeadEnd: false));
+        Assert.False(GamePlayer.ShouldContinueWarning(GameMode.GoldenTiles, looksLikeNoMovesPanel: true, confirmedDeadEnd: false));
+        Assert.False(GamePlayer.ShouldContinueWarning(GameMode.MatchAttack, looksLikeNoMovesPanel: true, confirmedDeadEnd: false));
+        Assert.False(GamePlayer.ShouldContinueWarning(GameMode.ScoreAttack, looksLikeNoMovesPanel: true, confirmedDeadEnd: false));
+    }
+
+    [Fact]
+    public void ShadowedWanTileWithStrongMarginIsAccepted()
+    {
+        Assert.True(TileReader.IsConfidentWanTop(bestTop: 0.41f, secondTop: 0.24f, bestFine: 0.54f, dense: false));
+        Assert.True(TileReader.IsConfidentWanTop(bestTop: 0.42f, secondTop: 0.26f, bestFine: 0.57f, dense: true));
+        Assert.False(TileReader.IsConfidentWanTop(bestTop: 0.41f, secondTop: 0.34f, bestFine: 0.54f, dense: false));
+        Assert.False(TileReader.IsConfidentWanTop(bestTop: 0.41f, secondTop: 0.24f, bestFine: 0.42f, dense: false));
+        Assert.True(TileReader.IsConfidentWanTop(bestTop: 0.50f, secondTop: 0.41f, bestFine: 0.48f, dense: false));
+        Assert.False(TileReader.IsConfidentWanTop(bestTop: 0.50f, secondTop: 0.44f, bestFine: 0.48f, dense: false));
+        Assert.True(TileReader.IsConfidentWanTop(bestTop: 0.50f, secondTop: 0.45f, bestFine: 0.48f, dense: true));
     }
 
     private static Face MakeFace(int x, FaceKind kind, bool available, float[] pattern)
