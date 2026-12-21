@@ -62,8 +62,88 @@ internal static class TileReader
         for (int i = 0; i < faces.Count; i++)
         {
             if (named[i].Name is null) continue;
-            faces[i] = faces[i] with { Name = named[i].Name, NameScore = named[i].Score };
+            Face face = faces[i];
+            string? name = named[i].Name;
+            if (theme == Theme.Tranquility && style != TileStyle.Large
+                && name is not null && !name.EndsWith('萬')
+                && LooksLikeWanInk(image, face.Bounds))
+            {
+                Coverage coverFace = boardCover.ForFace(face, i);
+                var wanCandidates = CoarseWan(image, face.Bounds, templates);
+                var verifiedWan = VerifyWan(image, coverFace, templates, wanCandidates);
+                if (verifiedWan.Name is not null) name = verifiedWan.Name;
+            }
+            if (theme == Theme.Tranquility && style != TileStyle.Large && face.Available)
+            {
+                if (name == "六条" && HasNineBambooColors(image, face.Bounds)) name = "九条";
+                if (name == "一萬" && HasTallWanRank(image, face.Bounds)) name = null;
+            }
+            if (name is not null) faces[i] = face with { Name = name, NameScore = named[i].Score };
         }
+    }
+
+    private static bool LooksLikeWanInk(PixelImage image, Rectangle face)
+    {
+        int topBlue = 0, bottomRed = 0;
+        int top = face.Top + face.Height / 8;
+        int middle = face.Top + face.Height / 2;
+        int bottom = face.Bottom - face.Height / 8;
+        for (int y = top; y < middle; y++)
+        for (int x = face.Left + face.Width / 8; x < face.Right - face.Width / 8; x++)
+        {
+            Rgb p = image[x, y];
+            if (p.Blue - p.Red >= 18 && p.Blue - p.Green >= 8) topBlue++;
+        }
+        for (int y = middle; y < bottom; y++)
+        for (int x = face.Left + face.Width / 8; x < face.Right - face.Width / 8; x++)
+        {
+            Rgb p = image[x, y];
+            if (p.Red - p.Green >= 22 && p.Red - p.Blue >= 22) bottomRed++;
+        }
+        return topBlue >= face.Width * 2 && bottomRed >= face.Width * 2;
+    }
+
+    // Tranquility's six bamboo uses green ink. The nine has ochre strokes in all three rows.
+    internal static bool HasNineBambooColors(PixelImage image, Rectangle face)
+    {
+        Rectangle ink = Rectangle.FromLTRB(face.Left + face.Width / 8, face.Top + face.Height / 9,
+            face.Right - face.Width / 8, face.Bottom - face.Height / 9);
+        int bandArea = ink.Width * ink.Height / 3;
+        if (bandArea < 100) return false;
+        Span<int> ochre = stackalloc int[3];
+        Span<int> green = stackalloc int[3];
+        for (int y = ink.Top; y < ink.Bottom; y++)
+        for (int x = ink.Left; x < ink.Right; x++)
+        {
+            Rgb p = image[x, y];
+            int band = (y - ink.Top) * 3 / ink.Height;
+            if (p.Red < 200 && p.Red - p.Green >= 10 && p.Red - p.Blue >= 49 && p.Green - p.Blue >= 30)
+                ochre[band]++;
+            if (p.Red < 185 && p.Green < 210 && p.Green - p.Red >= 10 && p.Green - p.Blue >= 28)
+                green[band]++;
+        }
+        for (int band = 0; band < 3; band++)
+            if (ochre[band] < bandArea * .09 || green[band] < bandArea * .15) return false;
+        return true;
+    }
+
+    // The one character has a single horizontal stroke. Taller blue ink is evidence against that name.
+    internal static bool HasTallWanRank(PixelImage image, Rectangle face)
+    {
+        int top = face.Bottom, bottom = face.Top;
+        for (int y = face.Top + face.Height / 10; y < face.Top + face.Height * 48 / 100; y++)
+        {
+            int count = 0;
+            for (int x = face.Left + face.Width / 6; x < face.Right - face.Width / 6; x++)
+            {
+                Rgb p = image[x, y];
+                if (p.Red < 110 && p.Blue - p.Red >= 15 && p.Blue - p.Green >= 9) count++;
+            }
+            if (count < Math.Max(2, face.Width / 20)) continue;
+            top = Math.Min(top, y);
+            bottom = y;
+        }
+        return bottom - top >= face.Height * .20;
     }
 
     private static long Hash(PixelImage image, Rectangle bounds)
@@ -124,6 +204,10 @@ internal static class TileReader
         return (bestName, best, wan);
     }
 
+    internal static bool IsConfidentWanTop(float bestTop, float secondTop, float bestFine, bool dense)
+        => (bestTop >= 0.45f && bestTop - secondTop >= (dense ? 0.04f : 0.08f))
+            || (bestTop >= 0.36f && bestTop - secondTop >= 0.12f && bestFine >= 0.50f);
+
     private static (string? Name, float Score) VerifyWan(PixelImage image, Coverage cover, Template[] templates,
         (float Score, int Template, int X, int Y, int W, int H)[] coarse)
     {
@@ -134,11 +218,12 @@ internal static class TileReader
 
         float bestTop = float.NegativeInfinity;
         float secondTop = float.NegativeInfinity;
+        float bestFine = float.NegativeInfinity;
         string? bestName = null;
         for (int i = 0; i < coarse.Length; i++)
         {
             Template template = templates[coarse[i].Template];
-            if (!template.Name.EndsWith('萬') || coarse[i].Score < bestCoarse - 0.08f) continue;
+            if (!template.Name.EndsWith('萬') || coarse[i].Score < bestCoarse - 0.22f) continue;
             var fine = FineScoreFast(image, cover, template, coarse[i]);
             float topBest = TopHalfScore(image, template, fine);
             for (int dy = -1; dy <= 1; dy++)
@@ -153,14 +238,15 @@ internal static class TileReader
             {
                 secondTop = bestTop;
                 bestTop = topBest;
+                bestFine = fine.Score;
                 bestName = template.Name;
             }
-            else             if (topBest > secondTop)
+            else if (topBest > secondTop)
             {
                 secondTop = topBest;
             }
         }
-        if (bestName is null || bestTop < 0.45f || bestTop - secondTop < 0.08f) return default;
+        if (bestName is null || !IsConfidentWanTop(bestTop, secondTop, bestFine, dense: false)) return default;
         return (bestName, bestTop);
     }
 
@@ -332,6 +418,7 @@ internal static class TileReader
         {
             float bestTop = float.NegativeInfinity;
             float secondTop = float.NegativeInfinity;
+            float bestFine = float.NegativeInfinity;
             for (int i = 0; i < refined.Length; i++)
             {
                 string name = templates[refined[i].Template].Name;
@@ -341,6 +428,7 @@ internal static class TileReader
                 {
                     secondTop = bestTop;
                     bestTop = top;
+                    bestFine = refined[i].Score;
                     winner = i;
                 }
                 else if (top > secondTop)
@@ -348,7 +436,7 @@ internal static class TileReader
                     secondTop = top;
                 }
             }
-            if (bestTop < 0.45f || bestTop - secondTop < 0.04f) return (null, 0, dense);
+            if (!IsConfidentWanTop(bestTop, secondTop, bestFine, dense: true)) return (null, 0, dense);
             bestName = templates[refined[winner].Template].Name;
             best = bestTop;
         }

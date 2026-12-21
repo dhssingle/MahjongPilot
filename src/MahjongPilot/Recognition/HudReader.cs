@@ -264,7 +264,7 @@ internal sealed partial class HudReader
         return result.Contains("challengecomplete") || result.Contains("challengewon")
             || result.Contains("挑战完成") || result.Contains("完成挑战") || result.Contains("挑战成功")
             || (mode == GameMode.Classic && (result.Contains("youwon") || result.Contains("puzzlecomplete")
-                || result.Contains("你赢了") || result.Contains("牌局完成")));
+                || result.Contains("你赢了") || result.Contains("你贏了") || result.Contains("牌局完成")));
     }
 
     private string ReadField(PixelImage image, double left, double right, int y, CancellationToken token, bool digitsOnly = false)

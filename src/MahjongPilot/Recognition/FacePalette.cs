@@ -227,7 +227,9 @@ internal static class FacePalette
                 if (Fraction(x + lead, y + lead, w - 2 * lead, h - 2 * lead) > .94) continue;
                 // Prefer complete connected faces over reconstructed frames.
                 var face = new Rectangle(area.X + x, area.Y + y, w, h);
-                target.Add(new Candidate(face, FaceKind.Regular, true, Math.Min(189, 111 + 31 * ring)));
+                // Keep the coverage ordering on a recovery pass when several reconstructions look nearly complete.
+                double shape = recovery ? 173 + 4 * ring : Math.Min(189, 111 + 31 * ring);
+                target.Add(new Candidate(face, FaceKind.Regular, true, shape));
             }
         }
 

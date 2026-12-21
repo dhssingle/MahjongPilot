@@ -53,6 +53,9 @@ internal static class LightningReader
         return null;
     }
 
+    internal static bool LooksLikeLightningFace(PixelImage image, Rectangle face)
+        => IsDarkLightningFace(image, face);
+
     public static int FaceHue(PixelImage image, Rectangle face, bool allowWarmMetal = false)
     {
         var top = image[face.X + face.Width * 3 / 4, face.Y + face.Height / 5];
@@ -101,14 +104,20 @@ internal static class LightningReader
 
     private static bool HasConsistentGlowHue(PixelImage image, Rectangle face, out int hue, bool allowWarmMetal = false)
     {
-        int h1 = FaceGlowHue(image[face.X + face.Width * 2 / 3, face.Y + face.Height * 4 / 5], allowWarmMetal);
-        int h2 = FaceGlowHue(image[face.X + face.Width * 3 / 4, face.Y + face.Height * 3 / 5], allowWarmMetal);
-        int h3 = FaceGlowHue(image[face.X + face.Width / 4, face.Y + face.Height * 4 / 5], allowWarmMetal);
-        if (h1 >= 0 && h2 >= 0 && HueDistance(h1, h2) <= 24) { hue = h1; return true; }
-        if (h1 >= 0 && h3 >= 0 && HueDistance(h1, h3) <= 24) { hue = h1; return true; }
-        if (h2 >= 0 && h3 >= 0 && HueDistance(h2, h3) <= 24) { hue = h2; return true; }
+        Rgb lower = image[face.X + face.Width * 2 / 3, face.Y + face.Height * 4 / 5];
+        Rgb middle = image[face.X + face.Width * 3 / 4, face.Y + face.Height * 3 / 5];
+        Rgb left = image[face.X + face.Width / 4, face.Y + face.Height * 4 / 5];
+        int h1 = FaceGlowHue(lower, allowWarmMetal), h2 = FaceGlowHue(middle, allowWarmMetal), h3 = FaceGlowHue(left, allowWarmMetal);
+        if (HasLight(lower, middle, h1, h2)) { hue = h1; return true; }
+        if (HasLight(lower, left, h1, h3)) { hue = h1; return true; }
+        if (HasLight(middle, left, h2, h3)) { hue = h2; return true; }
         hue = -1;
         return false;
+
+        // Without a matching digit, dark blue seen between neighboring tiles is insufficient evidence.
+        static bool HasLight(Rgb a, Rgb b, int first, int second)
+            => first >= 0 && second >= 0 && HueDistance(first, second) <= 24
+                && Math.Min(a.Lightness, b.Lightness) >= 100 && Math.Max(a.Lightness, b.Lightness) >= 126;
     }
 
     private static int FaceGlowHue(Rgb p, bool allowWarmMetal = false)

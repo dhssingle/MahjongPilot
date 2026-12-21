@@ -141,7 +141,49 @@ internal sealed class BoardReader
             faces[i] = face with { Available = IsLightningAvailable(face, faces, image) };
         }
         TileReader.Assign(image, faces, theme, style);
+        if (hasPaletteScale && style != TileStyle.Large)
+        {
+            bool realigned = false;
+            for (int i = 0; i < faces.Count; i++)
+            {
+                Face face = faces[i];
+                if (face is not { Available: true, Kind: FaceKind.Regular, Name: null, Shape: >= 180 and < 190 }) continue;
+                if (RefineRegularBounds(image, face.Bounds, width, nominalHeight, faces, face) is not { } frame
+                    || Math.Abs(frame.Y - face.Bounds.Y) < 4) continue;
+                faces[i] = face with { Bounds = frame, Pattern = ReadPattern(image, frame, style) };
+                realigned = true;
+            }
+            if (realigned)
+            {
+                RefineBoardAvailability(image, faces, theme);
+            }
+            bool recoveredFlowers = recovery && theme == Theme.Tranquility && RecoverBrightFlowers(image, faces);
+            if (realigned || recoveredFlowers) TileReader.Assign(image, faces, theme, style);
+        }
         return new BoardView(theme, faces.OrderBy(f => f.Bounds.Y).ThenBy(f => f.Bounds.X).ToArray(), width);
+    }
+
+    private static bool RecoverBrightFlowers(PixelImage image, List<Face> faces)
+    {
+        bool updated = false;
+        for (int i = 0; i < faces.Count; i++)
+        {
+            Face face = faces[i];
+            if (face is not { Kind: FaceKind.Regular, Available: false }) continue;
+            Rectangle b = face.Bounds;
+            int green = 0;
+            for (int yi = 3; yi <= 8; yi++)
+            for (int xi = 2; xi <= 6; xi++)
+            {
+                Rgb pixel = image[b.X + b.Width * xi / 8, b.Y + b.Height * yi / 10];
+                if (Classify(pixel, Theme.Tranquility) == (FaceKind.Green, true)) green++;
+            }
+            // A neighboring white tile can skew the detected kind, while the flower still fills most of the interior.
+            if (green < 18) continue;
+            faces[i] = face with { Kind = FaceKind.Green, Available = true, Name = null, NameScore = 0 };
+            updated = true;
+        }
+        return updated;
     }
 
     private static void RefineBoardAvailability(PixelImage image, List<Face> faces, Theme theme)
@@ -462,7 +504,7 @@ internal sealed class BoardReader
     }
 
     private static Rectangle? RefineRegularBounds(PixelImage image, Rectangle orig, int targetW, int targetH,
-        List<Face> acceptedFaces)
+        List<Face> acceptedFaces, Face? ignored = null)
     {
         int cx = orig.X + (orig.Width - targetW) / 2;
         int cy = orig.Y + (orig.Height - targetH) / 2;
@@ -507,6 +549,7 @@ internal sealed class BoardReader
             for (int fi = 0; fi < acceptedFaces.Count; fi++)
             {
                 Face f = acceptedFaces[fi];
+                if (ReferenceEquals(f, ignored)) continue;
                 if (f.Shape >= 185 && Overlap(f.Bounds, r) > .18)
                     return double.NegativeInfinity;
                 if (!botOccluded && (f.Shape >= 185 || f.Kind == FaceKind.Amber)
