@@ -14,13 +14,15 @@ if (args.Length == 0 || args is ["--help"] or ["-h"])
           recognize <board.png> [--theme THEME] [--style STYLE] [--mode MODE]
           play [--dry-run] [--activate | --no-activate] [--timeout-seconds N]
                [--theme THEME] [--style STYLE] [--mode MODE]
-               [--max-moves N] [--backtracks N] [--restarts N] [--hints]
+               [--max-moves N] [--backtracks N] [--restarts N] [--hints] [--shuffle] [--second-chance]
+          classic --expert [--output DIR] [--resume] [--second-chance]
+               [--theme THEME] [--style STYLE] [--backtracks N] [--restarts N]
           daily (--all-unfinished | --date YYYY-MM-DD) [--dry-run]
                [--activate | --no-activate] [--timeout-seconds N] [--output DIR]
                [--theme THEME] [--style STYLE] [--max-moves N] [--backtracks N] [--restarts N] [--hints]
 
         THEME: auto, tranquility, underwater, autumn-glade, cosmos
-        STYLE: auto, standard, large
+        STYLE: standard (default), auto, large
         MODE: auto, classic, daily-classic, golden-tiles, lightning-tiles, match-attack, score-attack
         HOTKEYS: F8 pauses or resumes, Esc stops.
         """);
@@ -60,6 +62,8 @@ try
     }
     if (args is ["daily", .. var dailyArgs])
         return DailyCommand.Run(dailyArgs, Console.Out, Console.Error, token);
+    if (args is ["classic", .. var classicArgs])
+        return ClassicCommand.Run(classicArgs, token);
     if (args is ["play", .. var options])
     {
         var settings = Settings.Parse(options, defaultActivate: true);

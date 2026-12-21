@@ -1,6 +1,6 @@
 # MahjongPilot
 
-MahjongPilot 是一个 Windows 命令行工具，用于在 Microsoft Mahjong 中自动识别牌局、规划并核对消牌，支持单局经典/每日挑战自动求解以及**整月每日挑战连续自动扫荡**。运行环境为 Windows 10 版本 2004 或更新版本、.NET 10 x64、Microsoft Mahjong 和 Windows OCR 语言组件。
+MahjongPilot 是一个 Windows 命令行工具，用于在 Microsoft Mahjong 中自动识别牌局、规划并核对消牌，支持单局求解、连续游玩 18 个经典专家牌型和整月每日挑战。运行环境为 Windows 10 版本 2004 或更新版本、.NET 10 x64、Microsoft Mahjong 和 Windows OCR 语言组件。
 
 ## 准备设置
 
@@ -25,7 +25,17 @@ MahjongPilot 是一个 Windows 命令行工具，用于在 Microsoft Mahjong 中
 .\MahjongPilot.exe play --theme tranquility --style standard
 ```
 
-实机调试可用 `.\MahjongPilot.exe play --max-moves 1 --backtracks 0` 验证单步消牌。每一步日志会写出配对的牌型。找不到可靠配对时，只有游戏弹出「没有更多的匹配」才按死局重开；否则截图和识别结果写到 `%TEMP%\mahjong-sweep\unresolved`，留给人工核对。
+实机调试可用 `.\MahjongPilot.exe play --max-moves 1 --backtracks 0` 验证单步消牌。经典牌局确认为死局后，可撤回到有备选配对的一步再继续。加 `--shuffle` 可使用局内洗牌。遇到有匹配但读不出的牌面时，截图和识别结果写到 `%TEMP%\mahjong-sweep\unresolved`。
+
+## 连续游玩经典专家牌型（`classic`）
+
+从经典牌局选择页启动。程序选择专家难度，并在每个牌型开始时重开牌局，核对计时归零后再消牌。单轮按顺序尝试全部 18 个牌型，死局时可撤销重选或使用游戏内洗牌。只有识别到胜利结算才记为通关。
+
+```powershell
+.\MahjongPilot.exe classic --expert --theme tranquility --style standard --output .\expert-run
+```
+
+加 `--second-chance` 可接受游戏提供的奖励洗牌机会。`--backtracks` 控制每盘的撤销重选次数（默认 4），`--restarts` 控制每个牌型的重开次数（默认 3）。程序逐局写入 `classic-report.json`，并保存开局与结算截图。中断后用原来的 `--output` 目录加 `--resume`，继续未确认通关的牌型。
 
 ## 连续清空每日挑战（`daily`）
 
@@ -58,6 +68,8 @@ dotnet build -c Release
 ./scripts/Invoke-DailyMonth.ps1 -Year 2026 -Month 1 -Day 1
 ```
 
+用 `-ThroughDay 15` 将测试日期设到月中，只开放当月 1–15 日。如果 Windows 会在长跑途中自动校时，可用 `-Day` 按天分批，例如 `./scripts/Invoke-DailyMonth.ps1 -Year 2026 -Month 11 -ThroughDay 15 -Day 1 -BudgetSeconds 570`。
+
 全年回归用 `./scripts/Invoke-DailyYear.ps1 -Year 2026`。再次运行时会跳过报告中已确认全部完成的月份，未完成月份仍按客户端日历续跑。
 
 ## 离线截图与识别（`capture` / `recognize`）
@@ -83,12 +95,12 @@ dotnet build -c Release
 | `--timeout-seconds N` | `play`、`daily` | 前台等待与页面切换超时上限（1–300 秒） |
 | `--output DIR` | `daily` | 指定 `daily-report.json` 与异常截图 `stop.png` 的输出目录 |
 | `--theme` | `play`、`daily`、`recognize` | `auto`（默认）、`tranquility`（宁静）、`underwater`（水下）、`autumn-glade`（秋）、`cosmos`（宇宙） |
-| `--style` | `play`、`daily`、`recognize` | `auto`（默认）、`standard`、`large`（识别左上角数字并单独核对花色） |
+| `--style` | `play`、`daily`、`recognize` | `standard`（默认）、`auto`、`large`（识别左上角数字并单独核对花色） |
 | `--mode` | `play`、`recognize` | `auto`（默认）、`classic`、`daily-classic`、`golden-tiles`、`lightning-tiles`、`match-attack`、`score-attack` |
 | `--max-moves N` | `play`、`daily` | 单局最多执行的已验证消牌步数（1–1000，默认 450） |
 | `--backtracks N` | `play`、`daily` | 单局允许尝试的自动撤销次数（0–100，默认 48） |
 | `--restarts N` | `play`、`daily` | 牌局卡死时允许按已记录牌面重开同一挑战的次数（0–100，默认 10） |
-| `--hints` | `play`、`daily` | 经典牌局找不到可靠牌对时允许调用游戏内提示 |
+| `--hints` | `play`、`daily` | 找不到可靠牌对时，允许在经典、每日经典、金色牌、匹配攻击和闪电牌中使用游戏内提示 |
 
 ## 实机与自动化验证
 

@@ -2,7 +2,10 @@ param(
     [ValidateRange(2000, 2099)][int] $Year = 2026,
     [ValidateRange(1, 12)][int] $Month = 1,
     [ValidateRange(0, 31)][int] $Day = 0,
+    [ValidateRange(0, 31)][int] $ThroughDay = 0,
     [ValidateRange(60, 36000)][int] $BudgetSeconds = 1800,
+    [ValidateRange(0, 100)][int] $Restarts = 10,
+    [switch] $Hints,
     [string] $Output,
     [switch] $ClockWorker,
     [int] $OwnerProcessId
@@ -10,8 +13,10 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $monthEnd = [DateTime]::DaysInMonth($Year, $Month)
-if ($Day -gt $monthEnd) { throw "Day $Day is outside the requested month." }
-$target = [DateTime]::new($Year, $Month, $monthEnd, 12, 0, 0, [DateTimeKind]::Local)
+if ($ThroughDay -gt $monthEnd) { throw "ThroughDay $ThroughDay is outside the requested month." }
+$openThrough = if ($ThroughDay) { $ThroughDay } else { $monthEnd }
+if ($Day -gt $openThrough) { throw "Day $Day is later than the last open date ($openThrough)." }
+$target = [DateTime]::new($Year, $Month, $openThrough, 12, 0, 0, [DateTimeKind]::Local)
 
 if ($ClockWorker) {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -39,6 +44,10 @@ if ($ClockWorker) {
         while ($clock.Elapsed.TotalSeconds -lt $BudgetSeconds -and -not (Test-Path -LiteralPath $release) -and (Get-Process -Id $OwnerProcessId -ErrorAction SilentlyContinue)) {
             Start-Sleep -Milliseconds 250
         }
+    }
+    catch {
+        $_.Exception.Message | Set-Content -LiteralPath (Join-Path $Output 'clock-error.txt')
+        throw
     }
     finally {
         if ($changed) {
@@ -73,7 +82,7 @@ try {
     try { $ownsClock = $clockLock.WaitOne(0) }
     catch [Threading.AbandonedMutexException] { $ownsClock = $true }
     if (-not $ownsClock) { throw 'Another MahjongPilot test already owns the system clock.' }
-    $workerArguments = '-NoProfile -ExecutionPolicy RemoteSigned -File "{0}" -ClockWorker -Year {1} -Month {2} -BudgetSeconds {3} -Output "{4}" -OwnerProcessId {5}' -f $PSCommandPath, $Year, $Month, $BudgetSeconds, $attempt, $PID
+    $workerArguments = '-NoProfile -ExecutionPolicy RemoteSigned -File "{0}" -ClockWorker -Year {1} -Month {2} -ThroughDay {3} -BudgetSeconds {4} -Output "{5}" -OwnerProcessId {6}' -f $PSCommandPath, $Year, $Month, $openThrough, $BudgetSeconds, $attempt, $PID
     $worker = Start-Process -FilePath "$env:WINDIR/System32/WindowsPowerShell/v1.0/powershell.exe" -Verb RunAs -WindowStyle Hidden -PassThru -ArgumentList $workerArguments
     $handshake = [Diagnostics.Stopwatch]::StartNew()
     while (-not (Test-Path -LiteralPath (Join-Path $attempt 'clock-ready.flag'))) {
@@ -94,6 +103,8 @@ try {
     New-Item -ItemType File -Path (Join-Path $attempt 'clock-begin.flag') | Out-Null
     $timer = [Diagnostics.Stopwatch]::StartNew()
     while (-not (Test-Path -LiteralPath (Join-Path $attempt 'clock-active.txt'))) {
+        $clockError = Join-Path $attempt 'clock-error.txt'
+        if (Test-Path -LiteralPath $clockError) { throw (Get-Content -LiteralPath $clockError -Raw) }
         if ($worker.HasExited -or $timer.Elapsed.TotalSeconds -ge 10) { throw 'The clock worker did not confirm the requested date.' }
         Start-Sleep -Milliseconds 200
     }
@@ -101,7 +112,8 @@ try {
     Start-Process explorer.exe -ArgumentList 'shell:AppsFolder\Microsoft.MicrosoftMahjong_8wekyb3d8bbwe!App' -WindowStyle Hidden
     Start-Sleep -Seconds 2
     $dateOption = if ($Day) { '--date "{0:yyyy-MM}-{1:00}"' -f $target, $Day } else { '--all-unfinished' }
-    $gameArguments = '"{0}" daily {1} --theme tranquility --style standard --activate --timeout-seconds 45 --backtracks 45 --output "{2}"' -f $dll, $dateOption, $attempt
+    $gameArguments = '"{0}" daily {1} --theme tranquility --style standard --activate --timeout-seconds 45 --backtracks 45 --restarts {2} --output "{3}"' -f $dll, $dateOption, $Restarts, $attempt
+    if ($Hints) { $gameArguments += ' --hints' }
     $game = Start-Process dotnet -PassThru -WindowStyle Hidden -ArgumentList $gameArguments -RedirectStandardOutput (Join-Path $attempt 'solver.json') -RedirectStandardError (Join-Path $attempt 'solver.log')
     Write-Output $attempt
     while (-not $game.WaitForExit(500)) {
