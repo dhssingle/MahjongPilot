@@ -39,7 +39,7 @@ internal sealed class BoardReader
         int margin = Math.Max(4 * offset, image.Width / 90);
         var area = Rectangle.Inflate(boardArea, -margin, -4 * offset);
 
-        var palette = FacePalette.Find(image, area, theme, minWidth, maxWidth, token, recovery);
+        var palette = FacePalette.Find(image, area, theme, minWidth, maxWidth, token, recovery, allowGold);
         palette.RemoveAll(face => InControlArea(face.Bounds, boardArea) || SitsOnUndoTray(image, face.Bounds, boardArea));
         candidates.AddRange(palette);
 
@@ -88,14 +88,42 @@ internal sealed class BoardReader
         int nominalHeight = hasPaletteScale ? PaletteHeight(palette, width) : (int)Math.Round(width * 1.355);
         RecoverJoinedEdges(image, area, width, theme, candidates, token, lightning, allowGold, solidMask);
         var faces = new List<Face>();
+        var incumbentScores = new List<float>();
         GameTextReader? text = lightning is { Length: > 0 } ? (textReader ??= new GameTextReader()) : null;
         int widthTolerance = hasPaletteScale ? knownTolerance : Math.Max(3, width / 6);
         foreach (var candidate in candidates.OrderByDescending(c => c.Shape))
         {
             Rectangle bounds = candidate.Bounds;
-            if (Math.Abs(bounds.Width - width) > widthTolerance) continue;
+            bool shrunkenRegular = hasPaletteScale && candidate.Kind == FaceKind.Regular && candidate.Available
+                && candidate.Shape <= 95 && bounds.Width >= (int)Math.Floor(width * .62) && bounds.Width < width - widthTolerance;
+            if (!shrunkenRegular && Math.Abs(bounds.Width - width) > widthTolerance) continue;
             if (InControlArea(bounds, boardArea) || SitsOnUndoTray(image, bounds, boardArea)) continue;
-            if (faces.Any(f => Overlap(f.Bounds, bounds) > .42)) continue;
+
+            int replaceIndex = -1;
+            int overlapCount = 0;
+            for (int fi = 0; fi < faces.Count; fi++)
+            {
+                if (Overlap(faces[fi].Bounds, bounds) > .42)
+                {
+                    overlapCount++;
+                    replaceIndex = fi;
+                }
+            }
+            Face? replacedIncumbent = null;
+            if (overlapCount > 1) continue;
+            if (overlapCount == 1)
+            {
+                Face inc = faces[replaceIndex];
+                if (inc.Shape >= 185
+                    || inc.Kind is not (FaceKind.Regular or FaceKind.Amber or FaceKind.Green)
+                    || candidate.Kind is not (FaceKind.Regular or FaceKind.Amber or FaceKind.Green))
+                    continue;
+                if (Math.Abs(inc.Bounds.X - bounds.X) < 5 && Math.Abs(inc.Bounds.Y - bounds.Y) < 5
+                    && inc.Kind == candidate.Kind && Math.Abs(inc.Bounds.Width - bounds.Width) < 4)
+                    continue;
+                replacedIncumbent = inc;
+            }
+
             if (hasPaletteScale && candidate.Shape < 172 && candidate.Kind != FaceKind.Regular
                 && (bounds.Width > width + 4 || bounds.Height > nominalHeight + 5))
                 bounds = RefineBounds(image, bounds, width, nominalHeight, theme, lightning, allowGold);
@@ -110,18 +138,65 @@ internal sealed class BoardReader
                         || Math.Abs(bounds.Height - nominalHeight) >= 3
                         || HasDarkTopStrip(image, bounds))
                     {
-                        if (RefineRegularBounds(image, bounds, width, nominalHeight, faces) is { } better)
+                        if (RefineRegularBounds(image, bounds, width, nominalHeight, faces, replacedIncumbent) is { } better)
                             bounds = better;
+                        else if (shrunkenRegular)
+                            continue;
                     }
-                    if ((candidate.Available && faces.Any(f => f.Shape >= 185 && Overlap(f.Bounds, bounds) > .30))
-                        || faces.Any(f => Overlap(f.Bounds, bounds) > .42))
-                        continue;
+                    bool blocked = false;
+                    for (int fi = 0; fi < faces.Count; fi++)
+                    {
+                        if (fi == replaceIndex) continue;
+                        Face f = faces[fi];
+                        if ((candidate.Available && f.Shape >= 185 && Overlap(f.Bounds, bounds) > .30)
+                            || Overlap(f.Bounds, bounds) > .42)
+                        {
+                            blocked = true;
+                            break;
+                        }
+                    }
+                    if (blocked) continue;
                 }
                 else if (bounds.Width > width + 4 || bounds.Height > nominalHeight + 5)
                 {
                     bounds = RefineBounds(image, bounds, width, nominalHeight, theme, lightning, allowGold);
                 }
             }
+
+            if (replaceIndex >= 0)
+            {
+                if (kind is not (FaceKind.Regular or FaceKind.Amber or FaceKind.Green)) continue;
+                bool otherConflict = false;
+                for (int fi = 0; fi < faces.Count; fi++)
+                {
+                    if (fi == replaceIndex) continue;
+                    if (Overlap(faces[fi].Bounds, bounds) > .42) { otherConflict = true; break; }
+                }
+                if (otherConflict) continue;
+
+                float incScore = incumbentScores[replaceIndex];
+                if (incScore == float.MinValue)
+                {
+                    incScore = TileReader.QuickTemplateScore(image, replacedIncumbent!.Bounds, replacedIncumbent.Kind, theme, style);
+                    incumbentScores[replaceIndex] = incScore;
+                }
+                float candScore = TileReader.QuickTemplateScore(image, bounds, kind, theme, style);
+                if (float.IsNaN(candScore) || float.IsNaN(incScore) || candScore < 0.56f || candScore < incScore + 0.14f)
+                    continue;
+
+                faces[replaceIndex] = new Face(bounds, kind, candidate.Available,
+                    ReadPattern(image, bounds, style), candidate.Shape)
+                {
+                    Lightning = counter,
+                    Rank = style == TileStyle.Large && kind == FaceKind.Regular && candidate.Available
+                        ? CounterDigits.ReadRank(image, bounds) : null,
+                    RankHue = style == TileStyle.Large && kind == FaceKind.Regular && candidate.Available
+                        ? ReadRankHue(image, bounds) : null
+                };
+                incumbentScores[replaceIndex] = candScore;
+                continue;
+            }
+
             faces.Add(new Face(bounds, kind, candidate.Available,
                 ReadPattern(image, bounds, style), candidate.Shape)
             {
@@ -131,6 +206,7 @@ internal sealed class BoardReader
                 RankHue = style == TileStyle.Large && kind == FaceKind.Regular && candidate.Available
                     ? ReadRankHue(image, bounds) : null
             });
+            incumbentScores.Add(float.MinValue);
         }
 
         RefineBoardAvailability(image, faces, theme);
@@ -147,9 +223,9 @@ internal sealed class BoardReader
             for (int i = 0; i < faces.Count; i++)
             {
                 Face face = faces[i];
-                if (face is not { Available: true, Kind: FaceKind.Regular, Name: null, Shape: >= 180 and < 190 }) continue;
+                if (face is not { Available: true, Kind: FaceKind.Regular, Name: null, Shape: < 190 }) continue;
                 if (RefineRegularBounds(image, face.Bounds, width, nominalHeight, faces, face) is not { } frame
-                    || Math.Abs(frame.Y - face.Bounds.Y) < 4) continue;
+                    || (Math.Abs(frame.X - face.Bounds.X) < 3 && Math.Abs(frame.Y - face.Bounds.Y) < 3)) continue;
                 faces[i] = face with { Bounds = frame, Pattern = ReadPattern(image, frame, style) };
                 realigned = true;
             }
@@ -158,7 +234,18 @@ internal sealed class BoardReader
                 RefineBoardAvailability(image, faces, theme);
             }
             bool recoveredFlowers = recovery && theme == Theme.Tranquility && RecoverBrightFlowers(image, faces);
-            if (realigned || recoveredFlowers) TileReader.Assign(image, faces, theme, style);
+            bool recoveredResidual = false;
+            if (recovery)
+            {
+                List<Face> residual = TileReader.ScanResidualTiles(image, area, boardArea, width, nominalHeight, faces, theme, style, allowGold, token);
+                if (residual.Count > 0)
+                {
+                    faces.AddRange(residual);
+                    RefineBoardAvailability(image, faces, theme);
+                    recoveredResidual = true;
+                }
+            }
+            if (realigned || recoveredFlowers || recoveredResidual) TileReader.Assign(image, faces, theme, style);
         }
         return new BoardView(theme, faces.OrderBy(f => f.Bounds.Y).ThenBy(f => f.Bounds.X).ToArray(), width);
     }
@@ -511,8 +598,11 @@ internal sealed class BoardReader
         double bestScore = double.NegativeInfinity;
         int bestX = cx, bestY = cy;
 
-        for (int dy = -14; dy <= 22; dy += 2)
-        for (int dx = -8; dx <= 8; dx += 2)
+        int padX = Math.Max(8, (targetW - orig.Width) / 2 + 8);
+        int padTop = Math.Max(14, (targetH - orig.Height) / 2 + 8);
+        int padBot = Math.Max(22, (targetH - orig.Height) / 2 + 12);
+        for (int dy = -padTop; dy <= padBot; dy += 2)
+        for (int dx = -padX; dx <= padX; dx += 2)
         {
             double score = ScoreProbe(cx + dx, cy + dy);
             if (score > bestScore)
@@ -545,26 +635,54 @@ internal sealed class BoardReader
             if (r.Left < 3 || r.Top < 3 || r.Right >= image.Width - 3 || r.Bottom >= image.Height - 3)
                 return double.NegativeInfinity;
 
-            bool botOccluded = false;
+            bool topOccluded = false, botOccluded = false, leftOccluded = false, rightOccluded = false;
             for (int fi = 0; fi < acceptedFaces.Count; fi++)
             {
                 Face f = acceptedFaces[fi];
                 if (ReferenceEquals(f, ignored)) continue;
-                if (f.Shape >= 185 && Overlap(f.Bounds, r) > .18)
+                if (f.Shape >= 185 && Overlap(f.Bounds, r) > .22)
                     return double.NegativeInfinity;
-                if (!botOccluded && (f.Shape >= 185 || f.Kind == FaceKind.Amber)
-                    && f.Bounds.Top < r.Bottom && f.Bounds.Top >= r.Bottom - 20
-                    && Math.Min(f.Bounds.Right, r.Right) - Math.Max(f.Bounds.Left, r.Left) > targetW / 2)
-                    botOccluded = true;
+                if (f.Shape >= 185 || f.Kind is FaceKind.Amber or FaceKind.Green or FaceKind.Lightning)
+                {
+                    int overlapX = Math.Min(f.Bounds.Right, r.Right) - Math.Max(f.Bounds.Left, r.Left);
+                    int overlapY = Math.Min(f.Bounds.Bottom, r.Bottom) - Math.Max(f.Bounds.Top, r.Top);
+                    if (!botOccluded && f.Bounds.Top < r.Bottom && f.Bounds.Top >= r.Bottom - 22 && overlapX > targetW / 2)
+                        botOccluded = true;
+                    if (!topOccluded && f.Bounds.Bottom > r.Top && f.Bounds.Bottom <= r.Top + 22 && overlapX > targetW / 2)
+                        topOccluded = true;
+                    if (!leftOccluded && f.Bounds.Right > r.Left && f.Bounds.Right <= r.Left + 20 && overlapY > targetH / 2)
+                        leftOccluded = true;
+                    if (!rightOccluded && f.Bounds.Left < r.Right && f.Bounds.Left >= r.Right - 20 && overlapY > targetH / 2)
+                        rightOccluded = true;
+                }
             }
 
+            int occludedSides = (topOccluded ? 1 : 0) + (botOccluded ? 1 : 0) + (leftOccluded ? 1 : 0) + (rightOccluded ? 1 : 0);
+            if (occludedSides > 2) return double.NegativeInfinity;
+
             double top = Edge(image, r, Side.Top);
-            if (top < 18) return double.NegativeInfinity;
+            if (!topOccluded && top < 18) return double.NegativeInfinity;
             double left = Edge(image, r, Side.Left);
             double right = Edge(image, r, Side.Right);
-            if (Math.Min(left, right) < 8 || Math.Max(left, right) < 24)
-                return double.NegativeInfinity;
             double bot = Edge(image, r, Side.Bottom);
+            if (!leftOccluded && !rightOccluded)
+            {
+                if (Math.Min(left, right) < 8 || Math.Max(left, right) < 24)
+                    return double.NegativeInfinity;
+            }
+            else if (leftOccluded && !rightOccluded)
+            {
+                if (right < 20) return double.NegativeInfinity;
+            }
+            else if (rightOccluded && !leftOccluded)
+            {
+                if (left < 20) return double.NegativeInfinity;
+            }
+            else
+            {
+                if ((topOccluded ? 0 : top) + (botOccluded ? 0 : bot) < 34)
+                    return double.NegativeInfinity;
+            }
             if (!botOccluded && bot < 14) return double.NegativeInfinity;
 
             int topDark = 0, topBright = 0, rimBright = 0;
@@ -572,24 +690,30 @@ internal sealed class BoardReader
             for (int i = 2; i <= 8; i++)
             {
                 int px = r.X + targetW * i / 10;
-                int l1 = image.GetUnchecked(px, yTop1).Lightness;
-                int l2 = image.GetUnchecked(px, yTop2).Lightness;
-                if (l1 < 105) topDark++;
-                if (l2 < 115) topDark++;
-                if (l1 >= 145) topBright++;
-                if (l2 >= 165) topBright++;
-                if (image.GetUnchecked(px, yBot).Lightness >= 145) rimBright++;
+                if (!topOccluded)
+                {
+                    int l1 = image.GetUnchecked(px, yTop1).Lightness;
+                    int l2 = image.GetUnchecked(px, yTop2).Lightness;
+                    if (l1 < 105) topDark++;
+                    if (l2 < 115) topDark++;
+                    if (l1 >= 145) topBright++;
+                    if (l2 >= 165) topBright++;
+                }
+                if (!botOccluded && image.GetUnchecked(px, yBot).Lightness >= 145) rimBright++;
             }
             int xLeft = r.X + 4, xRight = r.Right - 5;
             for (int i = 2; i <= 8; i++)
             {
                 int py = r.Y + targetH * i / 10;
-                if (image.GetUnchecked(xLeft, py).Lightness >= 155) rimBright++;
-                if (image.GetUnchecked(xRight, py).Lightness >= 155) rimBright++;
+                if (!leftOccluded && image.GetUnchecked(xLeft, py).Lightness >= 155) rimBright++;
+                if (!rightOccluded && image.GetUnchecked(xRight, py).Lightness >= 155) rimBright++;
             }
 
+            double topEff = topOccluded ? Math.Max(top, 28) : top;
             double botEff = botOccluded ? Math.Max(bot, 28) : bot;
-            double shape = top * .30 + Math.Min(left, right) * .25 + Math.Max(left, right) * .20 + botEff * .25;
+            double leftEff = leftOccluded ? Math.Max(left, 26) : left;
+            double rightEff = rightOccluded ? Math.Max(right, 26) : right;
+            double shape = topEff * .30 + Math.Min(leftEff, rightEff) * .25 + Math.Max(leftEff, rightEff) * .20 + botEff * .25;
             return shape + (topBright + rimBright) * 3.5 - topDark * 12.0;
         }
     }
@@ -840,7 +964,7 @@ internal sealed class BoardReader
         return other.Shape > face.Shape;
     }
 
-    private static double InteriorEdge(PixelImage image, Rectangle box, Rectangle peer)
+    internal static double InteriorEdge(PixelImage image, Rectangle box, Rectangle peer)
     {
         Rectangle hit = Rectangle.Intersect(box, peer);
         const int cross = 2;
@@ -1070,9 +1194,15 @@ internal sealed class BoardReader
             + (c2.Difference(color) < 52 ? 1 : 0) + (c3.Difference(color) < 52 ? 1 : 0) + (c4.Difference(color) < 52 ? 1 : 0);
         int sameKindCount = (k0.Kind == kind ? 1 : 0) + (k1.Kind == kind ? 1 : 0)
             + (k2.Kind == kind ? 1 : 0) + (k3.Kind == kind ? 1 : 0) + (k4.Kind == kind ? 1 : 0);
+        int wildCornerCount = (k0.Kind is FaceKind.Amber or FaceKind.Green ? 1 : 0)
+            + (k1.Kind is FaceKind.Amber or FaceKind.Green ? 1 : 0)
+            + (k2.Kind is FaceKind.Amber or FaceKind.Green ? 1 : 0)
+            + (k3.Kind is FaceKind.Amber or FaceKind.Green ? 1 : 0)
+            + (k4.Kind is FaceKind.Amber or FaceKind.Green ? 1 : 0);
 
         bool fallbackValid = kind != FaceKind.Dark
             && !(kind is FaceKind.Amber or FaceKind.Green && sameKindCount < 3)
+            && !(kind == FaceKind.Regular && sameKindCount < 3 && wildCornerCount >= 2)
             && !(kind != FaceKind.Gold && closeToMedian < 3);
         FaceKind fallback = fallbackValid ? kind : FaceKind.Dark;
         if (lightning is { Length: > 0 })
@@ -1095,6 +1225,8 @@ internal sealed class BoardReader
         }
 
         if (kind is FaceKind.Amber or FaceKind.Green && sameKindCount < 3)
+            return null;
+        if (kind == FaceKind.Regular && sameKindCount < 3 && wildCornerCount >= 2)
             return null;
         if (kind == FaceKind.Dark || (kind is not (FaceKind.Gold or FaceKind.Lightning) && closeToMedian < 3))
             return null;
@@ -1189,7 +1321,32 @@ internal sealed class BoardReader
         return best;
     }
 
-    private static (FaceKind Kind, bool Available) Classify(Rgb rgb, Theme theme)
+    internal static bool LooksLikeGoldFace(PixelImage image, Rectangle bounds)
+    {
+        static bool IsGoldRim(Rgb c) => c.Red >= c.Green && c.Red - c.Green <= 55 && c.Green - c.Blue >= 58;
+        Rgb c0 = At(image, bounds, .18, .12);
+        Rgb c1 = At(image, bounds, .84, .12);
+        Rgb c2 = At(image, bounds, .15, .85);
+        Rgb c3 = At(image, bounds, .84, .85);
+        Rgb c4 = At(image, bounds, .56, .09);
+        int upperGoldCount = (IsGoldRim(c0) ? 1 : 0) + (IsGoldRim(c1) ? 1 : 0) + (IsGoldRim(c4) ? 1 : 0);
+        if (upperGoldCount < 2
+            || c0.Red - c0.Green > 55 || c1.Red - c1.Green > 55 || c2.Red - c2.Green > 55
+            || c3.Red - c3.Green > 55 || c4.Red - c4.Green > 55)
+            return false;
+        int brightGold = (IsGoldRim(c0) && c0.Red >= 220 && c0.Green >= 178 ? 1 : 0)
+            + (IsGoldRim(c1) && c1.Red >= 220 && c1.Green >= 178 ? 1 : 0)
+            + (IsGoldRim(c2) && c2.Red >= 220 && c2.Green >= 178 ? 1 : 0)
+            + (IsGoldRim(c3) && c3.Red >= 220 && c3.Green >= 178 ? 1 : 0)
+            + (IsGoldRim(c4) && c4.Red >= 220 && c4.Green >= 178 ? 1 : 0);
+        return brightGold >= 2;
+    }
+
+    internal static bool HasWildTileEdges(PixelImage image, Rectangle bounds)
+        => Math.Max(Edge(image, bounds, Side.Top), Edge(image, bounds, Side.Bottom)) >= 24
+            && Math.Max(Edge(image, bounds, Side.Left), Edge(image, bounds, Side.Right)) >= 24;
+
+    internal static (FaceKind Kind, bool Available) Classify(Rgb rgb, Theme theme)
     {
         int r = rgb.Red, g = rgb.Green, b = rgb.Blue, light = rgb.Lightness;
         var (wild, free) = theme switch

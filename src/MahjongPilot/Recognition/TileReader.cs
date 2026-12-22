@@ -44,16 +44,20 @@ internal static class TileReader
         {
             Face face = faces[i];
             if (face.Kind is FaceKind.Gold or FaceKind.Lightning or FaceKind.Dark) return;
-            var key = new FaceKey(theme, style == TileStyle.Large, face.Bounds, face.Kind, Hash(image, face.Bounds));
+            var coverFace = boardCover.ForFace(face, i);
+            var key = new FaceKey(theme, style == TileStyle.Large, face.Bounds, face.Kind, face.Available, coverFace.MaskHash, Hash(image, face.Bounds));
             if (Named.TryGetValue(key, out var cached))
             {
                 named[i] = cached;
                 return;
             }
-            var coverFace = boardCover.ForFace(face, i);
-            var matched = MatchFast(image, coverFace, templates);
+            bool excludeOneWan = theme == Theme.Tranquility && style != TileStyle.Large
+                && face.Available && HasTallWanRank(image, face.Bounds, coverFace);
+            var matched = MatchFast(image, coverFace, templates, excludeOneWan);
             if (matched.Name is null)
-                matched = Match(image, coverFace, templates);
+                matched = Match(image, coverFace, templates, excludeOneWan);
+            if (matched.Name is null && face.Available)
+                matched = MatchMaskedAll(image, coverFace, templates, excludeOneWan);
             named[i] = (matched.Name, matched.Score);
             if (Named.Count > 4096) Named.Clear();
             Named[key] = named[i];
@@ -64,39 +68,331 @@ internal static class TileReader
             if (named[i].Name is null) continue;
             Face face = faces[i];
             string? name = named[i].Name;
+            Coverage? lazyCover = null;
             if (theme == Theme.Tranquility && style != TileStyle.Large
-                && name is not null && !name.EndsWith('萬')
-                && LooksLikeWanInk(image, face.Bounds))
+                && name is not null && !name.EndsWith('萬'))
             {
-                Coverage coverFace = boardCover.ForFace(face, i);
-                var wanCandidates = CoarseWan(image, face.Bounds, templates);
-                var verifiedWan = VerifyWan(image, coverFace, templates, wanCandidates);
-                if (verifiedWan.Name is not null) name = verifiedWan.Name;
+                lazyCover ??= boardCover.ForFace(face, i);
+                if (LooksLikeWanInk(image, face.Bounds, lazyCover.Value))
+                {
+                    bool excludeOneWan = face.Available && HasTallWanRank(image, face.Bounds, lazyCover.Value);
+                    var wanCandidates = CoarseWan(image, lazyCover.Value, templates);
+                    var verifiedWan = VerifyWan(image, lazyCover.Value, templates, wanCandidates, excludeOneWan);
+                    if (verifiedWan.Name is not null) name = verifiedWan.Name;
+                }
             }
             if (theme == Theme.Tranquility && style != TileStyle.Large && face.Available)
             {
-                if (name == "六条" && HasNineBambooColors(image, face.Bounds)) name = "九条";
-                if (name == "一萬" && HasTallWanRank(image, face.Bounds)) name = null;
+                if (name == "六条")
+                {
+                    lazyCover ??= boardCover.ForFace(face, i);
+                    if (HasNineBambooColors(image, face.Bounds, lazyCover.Value)) name = "九条";
+                }
+                if (name == "一萬")
+                {
+                    lazyCover ??= boardCover.ForFace(face, i);
+                    if (HasTallWanRank(image, face.Bounds, lazyCover.Value)) name = null;
+                }
             }
             if (name is not null) faces[i] = face with { Name = name, NameScore = named[i].Score };
         }
     }
 
-    private static bool LooksLikeWanInk(PixelImage image, Rectangle face)
+    internal static (string Name, FaceKind Kind, int Width, int Height, byte[] Rgb)[]? LoadTemplatesForTest(Theme theme, bool large = false)
+    {
+        Template[]? templates = Load(theme, large);
+        if (templates is null) return null;
+        var result = new (string Name, FaceKind Kind, int Width, int Height, byte[] Rgb)[templates.Length];
+        for (int i = 0; i < templates.Length; i++)
+        {
+            Template t = templates[i];
+            FaceKind kind = t.Name is "梅" or "兰" or "菊" or "竹" ? FaceKind.Green
+                : t.Name is "春" or "夏" or "秋" or "冬" ? FaceKind.Amber
+                : FaceKind.Regular;
+            result[i] = (t.Name, kind, t.Width, t.Height, t.Rgb);
+        }
+        return result;
+    }
+
+    internal static float QuickTemplateScore(PixelImage image, Rectangle bounds, FaceKind kind, Theme theme, TileStyle style)
+    {
+        if (theme == Theme.Auto || bounds.Width < 16 || bounds.Height < 20
+            || kind is not (FaceKind.Regular or FaceKind.Amber or FaceKind.Green))
+            return float.NaN;
+        Template[]? templates = Load(theme, style == TileStyle.Large);
+        if (templates is null || templates.Length == 0) return float.NaN;
+
+        Span<float> obs = stackalloc float[SmallCols * SmallRows * 3];
+        ReadOnlySpan<(int Dx, int Dy)> regShifts = [(0, 0), (-2, 0), (2, 0), (0, -2), (0, 2)];
+        ReadOnlySpan<(int Dx, int Dy)> wildShifts = [(0, 0), (-2, 0), (2, 0), (0, -2), (0, 2), (0, -6), (0, 6)];
+        ReadOnlySpan<(int Dx, int Dy)> shifts = kind == FaceKind.Regular ? regShifts : wildShifts;
+        float best = -1f;
+        for (int si = 0; si < shifts.Length; si++)
+        {
+            float energy = SampleSmall(image, Coverage.None, bounds.X + shifts[si].Dx, bounds.Y + shifts[si].Dy, bounds.Width, bounds.Height, obs);
+            if (energy < 1e-3f) continue;
+            for (int t = 0; t < templates.Length; t++)
+            {
+                if (!FitsKind(kind, templates[t].Name)) continue;
+                float score = ScoreSmall(obs, energy, templates[t]);
+                if (score > best) best = score;
+            }
+        }
+        return best;
+    }
+
+    internal static List<Face> ScanResidualTiles(PixelImage image, Rectangle area, Rectangle boardArea,
+        int tileW, int tileH, List<Face> existingFaces, Theme theme, TileStyle style, bool allowGold, CancellationToken token)
+    {
+        var recovered = new List<Face>();
+        if (theme == Theme.Auto || tileW < 24 || tileH < 30) return recovered;
+        Template[]? templates = Load(theme, style == TileStyle.Large);
+        if (templates is null || templates.Length < 30) return recovered;
+
+        var regIdx = new List<int>(34);
+        var amberIdx = new List<int>(4);
+        var greenIdx = new List<int>(4);
+        for (int t = 0; t < templates.Length; t++)
+        {
+            if (FitsKind(FaceKind.Amber, templates[t].Name)) amberIdx.Add(t);
+            else if (FitsKind(FaceKind.Green, templates[t].Name)) greenIdx.Add(t);
+            else if (FitsKind(FaceKind.Regular, templates[t].Name)) regIdx.Add(t);
+        }
+
+        int stepX = Math.Max(4, tileW / 9);
+        int stepY = Math.Max(4, tileH / 11);
+        int xEnd = area.Right - tileW;
+        int yEnd = area.Bottom - tileH;
+        if (xEnd < area.Left || yEnd < area.Top) return recovered;
+
+        int yCount = (yEnd - area.Top) / stepY + 1;
+        int chunks = Math.Min(Environment.ProcessorCount, Math.Max(1, yCount / 6));
+        var localHits = new List<(float Score, int Template, int X, int Y, FaceKind Kind)>[chunks];
+        double tileArea = tileW * (double)tileH;
+
+        Parallel.For(0, chunks, new ParallelOptions { CancellationToken = token }, chunk =>
+        {
+            var local = new List<(float Score, int Template, int X, int Y, FaceKind Kind)>();
+            Span<float> obs = stackalloc float[SmallCols * SmallRows * 3];
+            int yStartIdx = chunk * yCount / chunks;
+            int yStopIdx = (chunk + 1) * yCount / chunks;
+            for (int yi = yStartIdx; yi < yStopIdx; yi++)
+            {
+                token.ThrowIfCancellationRequested();
+                int y = area.Top + yi * stepY;
+                for (int x = area.Left; x <= xEnd; x += stepX)
+                {
+                    var rect = new Rectangle(x, y, tileW, tileH);
+                    if (BoardReader.InControlArea(rect, boardArea) || BoardReader.SitsOnUndoTray(image, rect, boardArea))
+                        continue;
+                    if (MaxOverlap(existingFaces, rect, tileArea) > 0.30
+                        || TotalOverlap(existingFaces, rect, tileArea) > 0.36)
+                        continue;
+
+                    FaceKind? kind = PrefilterBrightKind(image, rect, existingFaces, theme, allowGold);
+                    if (kind is null) continue;
+
+                    List<int> bucket = kind.Value switch
+                    {
+                        FaceKind.Amber => amberIdx,
+                        FaceKind.Green => greenIdx,
+                        _ => regIdx
+                    };
+                    if (bucket.Count == 0) continue;
+
+                    Coverage cover = Coverage.ForResidual(image, rect, kind.Value, existingFaces);
+                    float energy = SampleSmall(image, cover, x, y, tileW, tileH, obs);
+                    if (energy < 1e-3f) continue;
+
+                    float best = -1f;
+                    int bestT = -1;
+                    for (int bi = 0; bi < bucket.Count; bi++)
+                    {
+                        int t = bucket[bi];
+                        float s = ScoreSmall(obs, energy, templates[t]);
+                        if (s > best) { best = s; bestT = t; }
+                    }
+                    float coarseMin = kind.Value == FaceKind.Regular ? 0.48f : 0.34f;
+                    if (best >= coarseMin && bestT >= 0)
+                        local.Add((best, bestT, x, y, kind.Value));
+                }
+            }
+            localHits[chunk] = local;
+        });
+
+        var hits = new List<(float Score, int Template, int X, int Y, FaceKind Kind)>();
+        for (int c = 0; c < chunks; c++)
+            if (localHits[c] is { Count: > 0 } l) hits.AddRange(l);
+        if (hits.Count == 0) return recovered;
+
+        hits.Sort((a, b) => b.Score.CompareTo(a.Score));
+        var selected = new List<(float Score, int Template, int X, int Y, FaceKind Kind)>(10);
+        for (int i = 0; i < hits.Count && selected.Count < 10; i++)
+        {
+            var h = hits[i];
+            var hr = new Rectangle(h.X, h.Y, tileW, tileH);
+            bool dup = false;
+            for (int j = 0; j < selected.Count; j++)
+            {
+                var sr = new Rectangle(selected[j].X, selected[j].Y, tileW, tileH);
+                Rectangle hit = Rectangle.Intersect(hr, sr);
+                if (hit.Width > 0 && hit.Height > 0 && hit.Width * hit.Height / tileArea > 0.72)
+                {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) selected.Add(h);
+        }
+
+        var allFaces = new List<Face>(existingFaces.Count + selected.Count);
+        allFaces.AddRange(existingFaces);
+        int maxDW = Math.Max(6, tileW / 8);
+        int maxDH = Math.Max(8, tileH / 8);
+
+        for (int i = 0; i < selected.Count; i++)
+        {
+            token.ThrowIfCancellationRequested();
+            var h = selected[i];
+            var coarseRect = new Rectangle(h.X, h.Y, tileW, tileH);
+            if (MaxOverlap(allFaces, coarseRect, tileArea) > 0.32) continue;
+
+            Coverage cover = Coverage.ForResidual(image, coarseRect, h.Kind, allFaces);
+            bool excludeOneWan = theme == Theme.Tranquility && style != TileStyle.Large
+                && HasTallWanRank(image, coarseRect, cover);
+            var matched = MatchFast(image, cover, templates, excludeOneWan);
+            if (matched.Name is null)
+                matched = Match(image, cover, templates, excludeOneWan);
+            if (matched.Name is null && (h.Score >= 0.50f || h.Kind != FaceKind.Regular))
+                matched = MatchMaskedAll(image, cover, templates, excludeOneWan);
+
+            string? name = matched.Name;
+            Rectangle snapped = matched.Bounds;
+            if (name is null || snapped.Width < 16 || snapped.Height < 20) continue;
+            if (Math.Abs(snapped.Width - tileW) > maxDW || Math.Abs(snapped.Height - tileH) > maxDH) continue;
+            if (!boardArea.Contains(snapped)) continue;
+            if (BoardReader.InControlArea(snapped, boardArea) || BoardReader.SitsOnUndoTray(image, snapped, boardArea)) continue;
+            if (MaxOverlap(allFaces, snapped, snapped.Width * (double)snapped.Height) > 0.32) continue;
+
+            FaceKind? verifiedKind = PrefilterBrightKind(image, snapped, allFaces, theme, allowGold);
+            if (verifiedKind != h.Kind) continue;
+
+            Coverage snappedCover = Coverage.ForResidual(image, snapped, h.Kind, allFaces);
+            if (theme == Theme.Tranquility && style != TileStyle.Large && !name.EndsWith('萬')
+                && LooksLikeWanInk(image, snapped, snappedCover))
+            {
+                var wanCandidates = CoarseWan(image, snappedCover, templates);
+                var verifiedWan = VerifyWan(image, snappedCover, templates, wanCandidates, excludeOneWan, dense: true);
+                if (verifiedWan.Name is not null) name = verifiedWan.Name;
+            }
+            if (theme == Theme.Tranquility && style != TileStyle.Large)
+            {
+                if (name == "六条" && HasNineBambooColors(image, snapped, snappedCover)) name = "九条";
+                if (name == "一萬" && HasTallWanRank(image, snapped, snappedCover)) name = null;
+            }
+            if (name is null || !FitsKind(h.Kind, name)) continue;
+
+            Template? winTemplate = null;
+            for (int t = 0; t < templates.Length; t++)
+                if (templates[t].Name == name) { winTemplate = templates[t]; break; }
+            if (winTemplate is null) continue;
+
+            byte[] scaled = winTemplate.Scale(snapped.Width, snapped.Height);
+            float fullNcc = MaskedNcc(image, snappedCover, snapped.X, snapped.Y, snapped.Width, snapped.Height, scaled);
+            float minNcc = h.Kind == FaceKind.Regular ? 0.54f : 0.42f;
+            if (fullNcc < minNcc) continue;
+
+            var face = new Face(snapped, h.Kind, true, BoardReader.ReadPattern(image, snapped, style), 160)
+            {
+                Name = name,
+                NameScore = matched.Score
+            };
+            recovered.Add(face);
+            allFaces.Add(face);
+        }
+
+        return recovered;
+
+        static double TotalOverlap(List<Face> list, Rectangle rect, double rectArea)
+        {
+            double total = 0;
+            for (int i = 0; i < list.Count; i++)
+            {
+                Rectangle hit = Rectangle.Intersect(list[i].Bounds, rect);
+                if (hit.Width > 0 && hit.Height > 0)
+                    total += hit.Width * (double)hit.Height / rectArea;
+            }
+            return total;
+        }
+
+        static double MaxOverlap(List<Face> list, Rectangle rect, double rectArea)
+        {
+            double max = 0;
+            for (int i = 0; i < list.Count; i++)
+            {
+                Rectangle f = list[i].Bounds;
+                Rectangle hit = Rectangle.Intersect(f, rect);
+                if (hit.Width <= 0 || hit.Height <= 0) continue;
+                double areaHit = hit.Width * (double)hit.Height;
+                double ratio = Math.Max(areaHit / rectArea, areaHit / (f.Width * (double)f.Height));
+                if (ratio > max) max = ratio;
+            }
+            return max;
+        }
+
+        static FaceKind? PrefilterBrightKind(PixelImage img, Rectangle rect, List<Face> faces, Theme th, bool goldAllowed)
+        {
+            ReadOnlySpan<int> pct = [14, 38, 62, 86];
+            int valid = 0, brightReg = 0, brightAmber = 0, brightGreen = 0;
+            for (int yi = 0; yi < pct.Length; yi++)
+            {
+                int py = rect.Top + rect.Height * pct[yi] / 100;
+                if (py < 0 || py >= img.Height) continue;
+                for (int xi = 0; xi < pct.Length; xi++)
+                {
+                    int px = rect.Left + rect.Width * pct[xi] / 100;
+                    if (px < 0 || px >= img.Width) continue;
+                    bool occluded = false;
+                    for (int fi = 0; fi < faces.Count; fi++)
+                        if (faces[fi].Bounds.Contains(px, py)) { occluded = true; break; }
+                    if (occluded) continue;
+                    valid++;
+                    var (pk, avail) = BoardReader.Classify(img.GetUnchecked(px, py), th);
+                    if (!avail) continue;
+                    if (pk == FaceKind.Regular) brightReg++;
+                    else if (pk == FaceKind.Amber) brightAmber++;
+                    else if (pk == FaceKind.Green) brightGreen++;
+                }
+            }
+            if (valid < 6) return null;
+            if (brightAmber >= 3 && brightAmber >= brightReg && brightAmber >= brightGreen)
+                return goldAllowed && BoardReader.LooksLikeGoldFace(img, rect) ? null : FaceKind.Amber;
+            if (brightGreen >= 3 && brightGreen >= brightReg)
+                return FaceKind.Green;
+            if (brightReg >= 3)
+                return FaceKind.Regular;
+            return null;
+        }
+    }
+
+    private static bool LooksLikeWanInk(PixelImage image, Rectangle face, Coverage cover)
     {
         int topBlue = 0, bottomRed = 0;
         int top = face.Top + face.Height / 8;
         int middle = face.Top + face.Height / 2;
         int bottom = face.Bottom - face.Height / 8;
+        bool masked = cover.Masked;
         for (int y = top; y < middle; y++)
         for (int x = face.Left + face.Width / 8; x < face.Right - face.Width / 8; x++)
         {
+            if (masked && cover.Contains(x, y)) continue;
             Rgb p = image[x, y];
             if (p.Blue - p.Red >= 18 && p.Blue - p.Green >= 8) topBlue++;
         }
         for (int y = middle; y < bottom; y++)
         for (int x = face.Left + face.Width / 8; x < face.Right - face.Width / 8; x++)
         {
+            if (masked && cover.Contains(x, y)) continue;
             Rgb p = image[x, y];
             if (p.Red - p.Green >= 22 && p.Red - p.Blue >= 22) bottomRed++;
         }
@@ -105,6 +401,9 @@ internal static class TileReader
 
     // Tranquility's six bamboo uses green ink. The nine has ochre strokes in all three rows.
     internal static bool HasNineBambooColors(PixelImage image, Rectangle face)
+        => HasNineBambooColors(image, face, Coverage.None);
+
+    private static bool HasNineBambooColors(PixelImage image, Rectangle face, Coverage cover)
     {
         Rectangle ink = Rectangle.FromLTRB(face.Left + face.Width / 8, face.Top + face.Height / 9,
             face.Right - face.Width / 8, face.Bottom - face.Height / 9);
@@ -112,30 +411,42 @@ internal static class TileReader
         if (bandArea < 100) return false;
         Span<int> ochre = stackalloc int[3];
         Span<int> green = stackalloc int[3];
+        Span<int> valid = stackalloc int[3];
+        bool masked = cover.Masked;
         for (int y = ink.Top; y < ink.Bottom; y++)
         for (int x = ink.Left; x < ink.Right; x++)
         {
+            if (masked && cover.Contains(x, y)) continue;
             Rgb p = image[x, y];
             int band = (y - ink.Top) * 3 / ink.Height;
+            valid[band]++;
             if (p.Red < 200 && p.Red - p.Green >= 10 && p.Red - p.Blue >= 49 && p.Green - p.Blue >= 30)
                 ochre[band]++;
             if (p.Red < 185 && p.Green < 210 && p.Green - p.Red >= 10 && p.Green - p.Blue >= 28)
                 green[band]++;
         }
         for (int band = 0; band < 3; band++)
-            if (ochre[band] < bandArea * .09 || green[band] < bandArea * .15) return false;
+        {
+            int area = Math.Max(valid[band], bandArea / 2);
+            if (ochre[band] < area * .09 || green[band] < area * .15) return false;
+        }
         return true;
     }
 
     // The one character has a single horizontal stroke. Taller blue ink is evidence against that name.
     internal static bool HasTallWanRank(PixelImage image, Rectangle face)
+        => HasTallWanRank(image, face, Coverage.None);
+
+    private static bool HasTallWanRank(PixelImage image, Rectangle face, Coverage cover)
     {
         int top = face.Bottom, bottom = face.Top;
+        bool masked = cover.Masked;
         for (int y = face.Top + face.Height / 10; y < face.Top + face.Height * 48 / 100; y++)
         {
             int count = 0;
             for (int x = face.Left + face.Width / 6; x < face.Right - face.Width / 6; x++)
             {
+                if (masked && cover.Contains(x, y)) continue;
                 Rgb p = image[x, y];
                 if (p.Red < 110 && p.Blue - p.Red >= 15 && p.Blue - p.Green >= 9) count++;
             }
@@ -162,14 +473,14 @@ internal static class TileReader
         return (long)hash;
     }
 
-    private readonly record struct FaceKey(Theme Theme, bool Large, Rectangle Bounds, FaceKind Kind, long Hash);
+    private readonly record struct FaceKey(Theme Theme, bool Large, Rectangle Bounds, FaceKind Kind, bool Available, long MaskHash, long Hash);
 
-    private static (string? Name, float Score, bool Dense) MatchFast(PixelImage image, Coverage cover, Template[] templates)
+    private static (string? Name, float Score, bool Dense, Rectangle Bounds) MatchFast(PixelImage image, Coverage cover, Template[] templates, bool excludeOneWan = false)
     {
         Rectangle bounds = cover.Face;
         if (bounds.Width < 16 || bounds.Height < 20) return default;
 
-        var coarse = CoarseScoresFast(image, bounds, templates, cover.Kind);
+        var coarse = CoarseScoresFast(image, cover, templates);
         if (coarse.Length == 0) return default;
         Array.Sort(coarse, (a, b) => b.Score.CompareTo(a.Score));
 
@@ -182,56 +493,64 @@ internal static class TileReader
         bool wan = templates[refined[0].Template].Name.EndsWith('萬')
             || (keep > 1 && templates[refined[1].Template].Name.EndsWith('萬'));
 
-        if (refined[0].Score < 0.40f) return (null, 0, wan);
+        if (refined[0].Score < 0.40f) return (null, 0, wan, default);
 
         string bestName = templates[refined[0].Template].Name;
         float best = refined[0].Score;
         float second = refined.Length > 1 ? refined[1].Score : -1f;
+        var bestBounds = new Rectangle(refined[0].X, refined[0].Y, refined[0].W, refined[0].H);
         if (wan)
         {
-            var wide = CoarseWan(image, bounds, templates);
-            var verified = VerifyWan(image, cover, templates, wide.Length > 0 ? wide : coarse);
-            if (verified.Name is null) return (null, 0, true);
+            var wide = CoarseWan(image, cover, templates);
+            var verified = VerifyWan(image, cover, templates, wide.Length > 0 ? wide : coarse, excludeOneWan);
+            if (verified.Name is null) return (null, 0, true, default);
             bestName = verified.Name;
             best = verified.Score;
+            bestBounds = verified.Bounds;
         }
         else if (best < 0.40f || best - second < 0.012f)
         {
-            return (null, 0, false);
+            return (null, 0, false, default);
         }
 
-        if (!FitsKind(cover.Kind, bestName)) return (null, 0, wan);
-        return (bestName, best, wan);
+        if (!FitsKind(cover.Kind, bestName)) return (null, 0, wan, default);
+        return (bestName, best, wan, bestBounds);
     }
 
     internal static bool IsConfidentWanTop(float bestTop, float secondTop, float bestFine, bool dense)
         => (bestTop >= 0.45f && bestTop - secondTop >= (dense ? 0.04f : 0.08f))
             || (bestTop >= 0.36f && bestTop - secondTop >= 0.12f && bestFine >= 0.50f);
 
-    private static (string? Name, float Score) VerifyWan(PixelImage image, Coverage cover, Template[] templates,
-        (float Score, int Template, int X, int Y, int W, int H)[] coarse)
+    private static (string? Name, float Score, Rectangle Bounds) VerifyWan(PixelImage image, Coverage cover, Template[] templates,
+        (float Score, int Template, int X, int Y, int W, int H)[] coarse, bool excludeOneWan = false, bool dense = false)
     {
         float bestCoarse = float.NegativeInfinity;
         for (int i = 0; i < coarse.Length; i++)
-            if (templates[coarse[i].Template].Name.EndsWith('萬') && coarse[i].Score > bestCoarse)
+        {
+            string name = templates[coarse[i].Template].Name;
+            if (!name.EndsWith('萬') || (excludeOneWan && name == "一萬")) continue;
+            if (coarse[i].Score > bestCoarse)
                 bestCoarse = coarse[i].Score;
+        }
 
         float bestTop = float.NegativeInfinity;
         float secondTop = float.NegativeInfinity;
         float bestFine = float.NegativeInfinity;
         string? bestName = null;
+        Rectangle bestBounds = default;
         for (int i = 0; i < coarse.Length; i++)
         {
             Template template = templates[coarse[i].Template];
-            if (!template.Name.EndsWith('萬') || coarse[i].Score < bestCoarse - 0.22f) continue;
+            if (!template.Name.EndsWith('萬') || (excludeOneWan && template.Name == "一萬")
+                || coarse[i].Score < bestCoarse - 0.22f) continue;
             var fine = FineScoreFast(image, cover, template, coarse[i]);
-            float topBest = TopHalfScore(image, template, fine);
+            float topBest = TopHalfScore(image, cover, template, fine);
             for (int dy = -1; dy <= 1; dy++)
             for (int dx = -1; dx <= 1; dx++)
             {
                 if (dx == 0 && dy == 0) continue;
                 var at = (fine.Score, fine.Template, fine.X + dx, fine.Y + dy, fine.W, fine.H);
-                float top = TopHalfScore(image, template, at);
+                float top = TopHalfScore(image, cover, template, at);
                 if (top > topBest) topBest = top;
             }
             if (topBest > bestTop)
@@ -240,22 +559,24 @@ internal static class TileReader
                 bestTop = topBest;
                 bestFine = fine.Score;
                 bestName = template.Name;
+                bestBounds = new Rectangle(fine.X, fine.Y, fine.W, fine.H);
             }
             else if (topBest > secondTop)
             {
                 secondTop = topBest;
             }
         }
-        if (bestName is null || !IsConfidentWanTop(bestTop, secondTop, bestFine, dense: false)) return default;
-        return (bestName, bestTop);
+        if (bestName is null || !IsConfidentWanTop(bestTop, secondTop, bestFine, dense)) return default;
+        return (bestName, bestTop, bestBounds);
     }
 
     private static (float Score, int Template, int X, int Y, int W, int H)[] CoarseScoresFast(
-        PixelImage image, Rectangle bounds, Template[] templates, FaceKind kind)
+        PixelImage image, Coverage cover, Template[] templates)
     {
+        Rectangle bounds = cover.Face;
         var index = new List<int>(templates.Length);
         for (int t = 0; t < templates.Length; t++)
-            if (FitsKind(kind, templates[t].Name)) index.Add(t);
+            if (FitsKind(cover.Kind, templates[t].Name)) index.Add(t);
         if (index.Count == 0) return [];
 
         var best = new (float Score, int Template, int X, int Y, int W, int H)[index.Count];
@@ -268,7 +589,7 @@ internal static class TileReader
         for (int dx = -3; dx <= 3; dx += 3)
         {
             int x = bounds.X + dx, y = bounds.Y + dy;
-            float energy = SampleSmall(image, x, y, bounds.Width, bounds.Height, obs);
+            float energy = SampleSmall(image, cover, x, y, bounds.Width, bounds.Height, obs);
             if (energy < 1e-3f) continue;
             for (int i = 0; i < index.Count; i++)
             {
@@ -296,7 +617,7 @@ internal static class TileReader
             {
                 int x = bounds.X + (bounds.Width - tw) / 2 + dx;
                 int y = bounds.Y + (bounds.Height - th) / 2 + dy;
-                float energy = SampleSmall(image, x, y, tw, th, obs);
+                float energy = SampleSmall(image, cover, x, y, tw, th, obs);
                 if (energy < 1e-3f) continue;
                 for (int i = 0; i < index.Count; i++)
                 {
@@ -380,12 +701,12 @@ internal static class TileReader
         return denom < 1e-3 ? -1f : (float)(centered / denom);
     }
 
-    private static (string? Name, float Score, bool Dense) Match(PixelImage image, Coverage cover, Template[] templates)
+    private static (string? Name, float Score, bool Dense, Rectangle Bounds) Match(PixelImage image, Coverage cover, Template[] templates, bool excludeOneWan = false)
     {
         Rectangle bounds = cover.Face;
         if (bounds.Width < 16 || bounds.Height < 20) return default;
 
-        var coarse = CoarseScores(image, bounds, templates, cover.Kind);
+        var coarse = CoarseScores(image, cover, templates);
         if (coarse.Length == 0) return default;
         Array.Sort(coarse, (a, b) => b.Score.CompareTo(a.Score));
 
@@ -408,7 +729,7 @@ internal static class TileReader
             Array.Sort(refined, (a, b) => b.Score.CompareTo(a.Score));
         }
 
-        if (refined[0].Score < 0.40f) return (null, 0, dense);
+        if (refined[0].Score < 0.40f) return (null, 0, dense, default);
 
         int winner = 0;
         string bestName = templates[refined[0].Template].Name;
@@ -419,34 +740,85 @@ internal static class TileReader
             float bestTop = float.NegativeInfinity;
             float secondTop = float.NegativeInfinity;
             float bestFine = float.NegativeInfinity;
+            int wanWinner = -1;
             for (int i = 0; i < refined.Length; i++)
             {
                 string name = templates[refined[i].Template].Name;
-                if (!name.EndsWith('萬')) continue;
-                float top = TopHalfScore(image, templates[refined[i].Template], refined[i]);
+                if (!name.EndsWith('萬') || (excludeOneWan && name == "一萬")) continue;
+                float top = TopHalfScore(image, cover, templates[refined[i].Template], refined[i]);
                 if (top > bestTop)
                 {
                     secondTop = bestTop;
                     bestTop = top;
                     bestFine = refined[i].Score;
-                    winner = i;
+                    wanWinner = i;
                 }
                 else if (top > secondTop)
                 {
                     secondTop = top;
                 }
             }
-            if (!IsConfidentWanTop(bestTop, secondTop, bestFine, dense: true)) return (null, 0, dense);
+            if (wanWinner < 0 || !IsConfidentWanTop(bestTop, secondTop, bestFine, dense: true)) return (null, 0, dense, default);
+            winner = wanWinner;
             bestName = templates[refined[winner].Template].Name;
             best = bestTop;
         }
         else if (best < 0.40f || best - second < 0.012f)
         {
-            return (null, 0, dense);
+            return (null, 0, dense, default);
         }
 
-        if (!FitsKind(cover.Kind, bestName)) return (null, 0, dense);
-        return (bestName, best, dense);
+        if (!FitsKind(cover.Kind, bestName)) return (null, 0, dense, default);
+        return (bestName, best, dense, new Rectangle(refined[winner].X, refined[winner].Y, refined[winner].W, refined[winner].H));
+    }
+
+    private static (string? Name, float Score, bool Dense, Rectangle Bounds) MatchMaskedAll(
+        PixelImage image, Coverage cover, Template[] templates, bool excludeOneWan = false)
+    {
+        Rectangle bounds = cover.Face;
+        if (bounds.Width < 16 || bounds.Height < 20) return default;
+
+        var coarse = CoarseScores(image, cover, templates);
+        if (coarse.Length == 0) return default;
+
+        var allFine = new List<(float Score, int Template, int X, int Y, int W, int H)>(coarse.Length);
+        for (int i = 0; i < coarse.Length; i++)
+        {
+            string name = templates[coarse[i].Template].Name;
+            if (excludeOneWan && name == "一萬") continue;
+            allFine.Add(FineScoreFast(image, cover, templates[coarse[i].Template], coarse[i]));
+        }
+        if (allFine.Count == 0) return default;
+        allFine.Sort((a, b) => b.Score.CompareTo(a.Score));
+
+        int keep = Math.Min(6, allFine.Count);
+        var refined = new (float Score, int Template, int X, int Y, int W, int H)[keep];
+        for (int i = 0; i < keep; i++)
+            refined[i] = FineScore(image, cover, templates[allFine[i].Template], allFine[i], dense: true);
+        Array.Sort(refined, (a, b) => b.Score.CompareTo(a.Score));
+
+        if (refined[0].Score < 0.40f) return (null, 0, true, default);
+
+        string bestName = templates[refined[0].Template].Name;
+        float best = refined[0].Score;
+        float second = refined.Length > 1 ? refined[1].Score : -1f;
+        var bestBounds = new Rectangle(refined[0].X, refined[0].Y, refined[0].W, refined[0].H);
+        if (bestName.EndsWith('萬') || (refined.Length > 1 && templates[refined[1].Template].Name.EndsWith('萬')))
+        {
+            var wide = CoarseWan(image, cover, templates);
+            var verified = VerifyWan(image, cover, templates, wide.Length > 0 ? wide : coarse, excludeOneWan, dense: true);
+            if (verified.Name is null) return (null, 0, true, default);
+            bestName = verified.Name;
+            best = verified.Score;
+            bestBounds = verified.Bounds;
+        }
+        else if (best < 0.40f || best - second < 0.012f)
+        {
+            return (null, 0, true, default);
+        }
+
+        if (!FitsKind(cover.Kind, bestName)) return (null, 0, true, default);
+        return (bestName, best, true, bestBounds);
     }
 
     private static bool FitsKind(FaceKind kind, string name)
@@ -463,8 +835,9 @@ internal static class TileReader
     }
 
     private static (float Score, int Template, int X, int Y, int W, int H)[] CoarseWan(
-        PixelImage image, Rectangle bounds, Template[] templates)
+        PixelImage image, Coverage cover, Template[] templates)
     {
+        Rectangle bounds = cover.Face;
         var index = new List<int>(9);
         for (int t = 0; t < templates.Length; t++)
             if (templates[t].Name.EndsWith('萬')) index.Add(t);
@@ -486,7 +859,7 @@ internal static class TileReader
             {
                 int x = bounds.X + (bounds.Width - tw) / 2 + dx;
                 int y = bounds.Y + (bounds.Height - th) / 2 + dy;
-                float energy = SampleSmall(image, x, y, tw, th, obs);
+                float energy = SampleSmall(image, cover, x, y, tw, th, obs);
                 if (energy < 1e-3f) continue;
                 for (int i = 0; i < index.Count; i++)
                 {
@@ -500,11 +873,12 @@ internal static class TileReader
     }
 
     private static (float Score, int Template, int X, int Y, int W, int H)[] CoarseScores(
-        PixelImage image, Rectangle bounds, Template[] templates, FaceKind kind)
+        PixelImage image, Coverage cover, Template[] templates)
     {
+        Rectangle bounds = cover.Face;
         var index = new List<int>(templates.Length);
         for (int t = 0; t < templates.Length; t++)
-            if (FitsKind(kind, templates[t].Name)) index.Add(t);
+            if (FitsKind(cover.Kind, templates[t].Name)) index.Add(t);
         if (index.Count == 0) return [];
 
         var best = new (float Score, int Template, int X, int Y, int W, int H)[index.Count];
@@ -523,7 +897,7 @@ internal static class TileReader
             {
                 int x = bounds.X + (bounds.Width - tw) / 2 + dx;
                 int y = bounds.Y + (bounds.Height - th) / 2 + dy;
-                float energy = SampleSmall(image, x, y, tw, th, obs);
+                float energy = SampleSmall(image, cover, x, y, tw, th, obs);
                 if (energy < 1e-3f) continue;
                 for (int i = 0; i < index.Count; i++)
                 {
@@ -536,36 +910,87 @@ internal static class TileReader
         return best;
     }
 
-    private static float SampleSmall(PixelImage image, int x, int y, int w, int h, Span<float> obs)
+    private static float SampleSmall(PixelImage image, Coverage cover, int x, int y, int w, int h, Span<float> obs)
     {
         const int cols = SmallCols, rows = SmallRows;
-        double sumR = 0, sumG = 0, sumB = 0;
+        if (!cover.Masked)
+        {
+            double sumR = 0, sumG = 0, sumB = 0;
+            for (int row = 0; row < rows; row++)
+            for (int col = 0; col < cols; col++)
+            {
+                int px = x + (col * 2 + 1) * w / (cols * 2);
+                int py = y + (row * 2 + 1) * h / (rows * 2);
+                Rgb p = (uint)px < (uint)image.Width && (uint)py < (uint)image.Height
+                    ? image.GetUnchecked(px, py) : image[px, py];
+                int i = (row * cols + col) * 3;
+                obs[i] = p.Red;
+                obs[i + 1] = p.Green;
+                obs[i + 2] = p.Blue;
+                sumR += p.Red; sumG += p.Green; sumB += p.Blue;
+            }
+
+            float meanR = (float)(sumR / (cols * rows));
+            float meanG = (float)(sumG / (cols * rows));
+            float meanB = (float)(sumB / (cols * rows));
+            double energy = 0;
+            for (int i = 0; i < cols * rows; i++)
+            {
+                obs[i * 3] -= meanR;
+                obs[i * 3 + 1] -= meanG;
+                obs[i * 3 + 2] -= meanB;
+                energy += obs[i * 3] * obs[i * 3] + obs[i * 3 + 1] * obs[i * 3 + 1] + obs[i * 3 + 2] * obs[i * 3 + 2];
+            }
+            return (float)energy;
+        }
+
+        Span<bool> valid = stackalloc bool[cols * rows];
+        double mSumR = 0, mSumG = 0, mSumB = 0;
+        int validCount = 0;
         for (int row = 0; row < rows; row++)
         for (int col = 0; col < cols; col++)
         {
             int px = x + (col * 2 + 1) * w / (cols * 2);
             int py = y + (row * 2 + 1) * h / (rows * 2);
+            int cell = row * cols + col;
+            if (cover.Contains(px, py))
+            {
+                valid[cell] = false;
+                continue;
+            }
             Rgb p = (uint)px < (uint)image.Width && (uint)py < (uint)image.Height
                 ? image.GetUnchecked(px, py) : image[px, py];
-            int i = (row * cols + col) * 3;
+            int i = cell * 3;
             obs[i] = p.Red;
             obs[i + 1] = p.Green;
             obs[i + 2] = p.Blue;
-            sumR += p.Red; sumG += p.Green; sumB += p.Blue;
+            mSumR += p.Red; mSumG += p.Green; mSumB += p.Blue;
+            valid[cell] = true;
+            validCount++;
         }
 
-        float meanR = (float)(sumR / (cols * rows));
-        float meanG = (float)(sumG / (cols * rows));
-        float meanB = (float)(sumB / (cols * rows));
-        double energy = 0;
+        if (validCount < cols * rows * 45 / 100) return 0f;
+
+        float mMeanR = (float)(mSumR / validCount);
+        float mMeanG = (float)(mSumG / validCount);
+        float mMeanB = (float)(mSumB / validCount);
+        double mEnergy = 0;
         for (int i = 0; i < cols * rows; i++)
         {
-            obs[i * 3] -= meanR;
-            obs[i * 3 + 1] -= meanG;
-            obs[i * 3 + 2] -= meanB;
-            energy += obs[i * 3] * obs[i * 3] + obs[i * 3 + 1] * obs[i * 3 + 1] + obs[i * 3 + 2] * obs[i * 3 + 2];
+            int o = i * 3;
+            if (!valid[i])
+            {
+                obs[o] = 0f;
+                obs[o + 1] = 0f;
+                obs[o + 2] = 0f;
+                continue;
+            }
+            obs[o] -= mMeanR;
+            obs[o + 1] -= mMeanG;
+            obs[o + 2] -= mMeanB;
+            mEnergy += obs[o] * obs[o] + obs[o + 1] * obs[o + 1] + obs[o + 2] * obs[o + 2];
         }
-        return (float)energy;
+        return (float)mEnergy;
     }
 
     private static float ScoreSmall(ReadOnlySpan<float> obs, float obsEnergy, Template template)
@@ -632,12 +1057,12 @@ internal static class TileReader
         return (best, hint.Template, bestX, bestY, bestW, bestH);
     }
 
-    private static float TopHalfScore(PixelImage image, Template template,
+    private static float TopHalfScore(PixelImage image, Coverage cover, Template template,
         (float Score, int Template, int X, int Y, int W, int H) place)
     {
         int th = Math.Max(8, place.H / 2);
         byte[] scaled = template.Scale(place.W, place.H);
-        return MaskedNcc(image, Coverage.None, place.X, place.Y, place.W, th, scaled);
+        return MaskedNcc(image, cover, place.X, place.Y, place.W, th, scaled);
     }
 
     private static float MaskedNcc(PixelImage image, Coverage cover,
@@ -676,71 +1101,277 @@ internal static class TileReader
 
     private readonly struct Coverage
     {
-        private readonly int[]? owner;
-        private readonly int width;
-        private readonly int height;
+        private readonly PixelImage? image;
+        private readonly List<Face>? faces;
+        private readonly Rectangle[]? fullMasks;
+        private readonly Rectangle[]? outsideMasks;
 
-        private Coverage(int[]? owner, int width, int height)
+        private Coverage(PixelImage? image, List<Face>? faces, Rectangle[]? fullMasks, Rectangle[]? outsideMasks)
         {
-            this.owner = owner;
-            this.width = width;
-            this.height = height;
+            this.image = image;
+            this.faces = faces;
+            this.fullMasks = fullMasks;
+            this.outsideMasks = outsideMasks;
         }
 
-        public static Coverage None => new(null, 0, 0);
+        public static Coverage None => default;
 
         public Rectangle Face { get; private init; }
         public FaceKind Kind { get; private init; }
-
-        public int Index { get; private init; } = -1;
-        public bool Masked { get; private init; }
+        public bool Masked => (fullMasks is { Length: > 0 }) || (outsideMasks is { Length: > 0 });
+        public long MaskHash { get; private init; }
 
         public static Coverage Build(PixelImage image, List<Face> faces)
+            => new(image, faces, null, null);
+
+        public static Coverage ForResidual(PixelImage image, Rectangle bounds, FaceKind kind, List<Face> existingFaces)
         {
-            var owner = new int[image.Width * image.Height];
-            Array.Fill(owner, -1);
-            for (int i = 0; i < faces.Count; i++)
+            Rectangle search = Rectangle.Inflate(bounds, 12, 12);
+            List<Rectangle>? full = null;
+            List<Rectangle>? outside = null;
+            for (int j = 0; j < existingFaces.Count; j++)
             {
-                Rectangle other = faces[i].Bounds;
-                int left = Math.Max(0, other.Left);
-                int top = Math.Max(0, other.Top);
-                int right = Math.Min(image.Width, other.Right);
-                int bottom = Math.Min(image.Height, other.Bottom);
-                for (int y = top; y < bottom; y++)
-                for (int x = left; x < right; x++)
+                Rectangle ob = existingFaces[j].Bounds;
+                if (!search.IntersectsWith(ob)) continue;
+                Rectangle hit = Rectangle.Intersect(bounds, ob);
+                if (hit.Width > 0 && hit.Height > 0)
                 {
-                    int at = y * image.Width + x;
-                    owner[at] = owner[at] == -1 ? i : -2;
+                    full ??= [];
+                    full.Add(ob);
+                }
+                else
+                {
+                    outside ??= [];
+                    outside.Add(ob);
                 }
             }
-            return new Coverage(owner, image.Width, image.Height);
+            var dummyFace = new Face(bounds, kind, true, [], 160);
+            DetectShadowStrips(image, dummyFace, ref full);
+            return new Coverage(null, null, full is { Count: > 0 } ? full.ToArray() : null,
+                outside is { Count: > 0 } ? outside.ToArray() : null)
+            {
+                Face = bounds,
+                Kind = kind
+            };
         }
 
         public Coverage ForFace(Face face, int index)
         {
-            bool masked = false;
-            if (owner is not null)
+            if (image is null || faces is null)
+                return new Coverage(null, null, null, null) { Face = face.Bounds, Kind = face.Kind };
+
+            Rectangle bounds = face.Bounds;
+            Rectangle search = Rectangle.Inflate(bounds, 12, 12);
+            List<Rectangle>? full = null;
+            List<Rectangle>? outside = null;
+
+            for (int j = 0; j < faces.Count; j++)
             {
-                Rectangle bounds = face.Bounds;
-                int left = Math.Max(0, bounds.Left - 12);
-                int top = Math.Max(0, bounds.Top - 12);
-                int right = Math.Min(width, bounds.Right + 12);
-                int bottom = Math.Min(height, bounds.Bottom + 12);
-                for (int y = top; y < bottom && !masked; y++)
-                for (int x = left; x < right; x++)
+                if (j == index) continue;
+                Face other = faces[j];
+                if (!search.IntersectsWith(other.Bounds)) continue;
+                Rectangle hit = Rectangle.Intersect(bounds, other.Bounds);
+                if (hit.Width > 0 && hit.Height > 0 && IsHigherOccluder(image, face, other))
                 {
-                    int at = owner[y * width + x];
-                    if (at != -1 && at != index) { masked = true; break; }
+                    full ??= [];
+                    full.Add(other.Bounds);
+                }
+                else
+                {
+                    outside ??= [];
+                    outside.Add(other.Bounds);
                 }
             }
-            return new Coverage(owner, width, height) { Face = face.Bounds, Kind = face.Kind, Index = index, Masked = masked };
+
+            DetectShadowStrips(image, face, ref full);
+
+            Rectangle[]? fullArr = full is { Count: > 0 } ? full.ToArray() : null;
+            Rectangle[]? outArr = outside is { Count: > 0 } ? outside.ToArray() : null;
+            ulong hash = 1469598103934665603UL;
+            if (fullArr is not null)
+            {
+                for (int i = 0; i < fullArr.Length; i++)
+                {
+                    Rectangle r = fullArr[i];
+                    hash = (hash ^ (uint)r.X) * 1099511628211UL;
+                    hash = (hash ^ (uint)r.Y) * 1099511628211UL;
+                    hash = (hash ^ (uint)r.Width) * 1099511628211UL;
+                    hash = (hash ^ (uint)r.Height) * 1099511628211UL;
+                }
+            }
+
+            return new Coverage(null, null, fullArr, outArr)
+            {
+                Face = bounds,
+                Kind = face.Kind,
+                MaskHash = (long)hash
+            };
         }
 
         public bool Contains(int x, int y)
         {
-            if (owner is null || x < 0 || y < 0 || x >= width || y >= height) return false;
-            int at = owner[y * width + x];
-            return at != -1 && at != Index;
+            if (fullMasks is not null)
+            {
+                for (int i = 0; i < fullMasks.Length; i++)
+                    if (fullMasks[i].Contains(x, y)) return true;
+            }
+            if (outsideMasks is not null && !Face.Contains(x, y))
+            {
+                for (int i = 0; i < outsideMasks.Length; i++)
+                    if (outsideMasks[i].Contains(x, y)) return true;
+            }
+            return false;
+        }
+
+        private static bool IsHigherOccluder(PixelImage image, Face self, Face other)
+        {
+            if (other.Available && !self.Available) return true;
+            if (!other.Available && self.Available) return false;
+            if (other.Shape >= 185 && self.Shape < 185) return true;
+            if (self.Shape >= 185 && other.Shape < 185) return false;
+            if (other.Shape > self.Shape + 8) return true;
+            if (self.Shape > other.Shape + 8) return false;
+            double otherEdge = BoardReader.InteriorEdge(image, other.Bounds, self.Bounds);
+            double selfEdge = BoardReader.InteriorEdge(image, self.Bounds, other.Bounds);
+            return otherEdge >= 0 && selfEdge >= 0 && otherEdge > selfEdge + 6;
+        }
+
+        private static void DetectShadowStrips(PixelImage image, Face face, ref List<Rectangle>? full)
+        {
+            Rectangle b = face.Bounds;
+            if (b.Width < 20 || b.Height < 24) return;
+            if (face.Kind is not (FaceKind.Regular or FaceKind.Green or FaceKind.Amber)) return;
+
+            int refL = 0;
+            if (face.Kind == FaceKind.Regular)
+            {
+                var lumas = new List<int>(36);
+                int x0 = Math.Max(0, b.Left + b.Width / 5);
+                int x1 = Math.Min(image.Width, b.Right - b.Width / 5);
+                int y0 = Math.Max(0, b.Top + b.Height / 5);
+                int y1 = Math.Min(image.Height, b.Bottom - b.Height / 5);
+                int stepX = Math.Max(1, (x1 - x0) / 6);
+                int stepY = Math.Max(1, (y1 - y0) / 6);
+                for (int y = y0; y < y1; y += stepY)
+                for (int x = x0; x < x1; x += stepX)
+                {
+                    if (IsInsideAny(full, x, y)) continue;
+                    lumas.Add(image.GetUnchecked(x, y).Lightness);
+                }
+                if (lumas.Count < 10) return;
+                lumas.Sort();
+                refL = lumas[lumas.Count * 3 / 4];
+                if (refL < 120) return;
+            }
+
+            int maxY = Math.Clamp((int)Math.Round(b.Height * (face.Kind == FaceKind.Regular ? 0.14 : 0.12)), 3, 16);
+            int maxX = Math.Clamp((int)Math.Round(b.Width * (face.Kind == FaceKind.Regular ? 0.14 : 0.12)), 3, 16);
+            int darkThreshold = face.Kind == FaceKind.Regular ? refL - 42 : 85;
+            bool isWild = face.Kind != FaceKind.Regular;
+
+            int topInset = MeasureHorizontalStrip(image, b, full, maxY, fromTop: true, darkThreshold, isWild);
+            int botInset = MeasureHorizontalStrip(image, b, full, maxY, fromTop: false, darkThreshold, isWild);
+            int leftInset = MeasureVerticalStrip(image, b, full, maxX, fromLeft: true, darkThreshold, isWild);
+            int rightInset = MeasureVerticalStrip(image, b, full, maxX, fromLeft: false, darkThreshold, isWild);
+
+            if (topInset >= 2) { full ??= []; full.Add(new Rectangle(b.X, b.Y, b.Width, topInset)); }
+            if (botInset >= 2) { full ??= []; full.Add(new Rectangle(b.X, b.Bottom - botInset, b.Width, botInset)); }
+            if (leftInset >= 2) { full ??= []; full.Add(new Rectangle(b.X, b.Y, leftInset, b.Height)); }
+            if (rightInset >= 2) { full ??= []; full.Add(new Rectangle(b.Right - rightInset, b.Y, rightInset, b.Height)); }
+        }
+
+        private static int MeasureHorizontalStrip(PixelImage image, Rectangle b, List<Rectangle>? occluders,
+            int maxInset, bool fromTop, int darkThreshold, bool isWild)
+        {
+            int xStart = Math.Max(0, b.Left + b.Width * 15 / 100);
+            int xEnd = Math.Min(image.Width, b.Right - b.Width * 15 / 100);
+            int step = Math.Max(1, (xEnd - xStart) / 14);
+            int inset = 0;
+            for (int d = 0; d < maxInset; d++)
+            {
+                int y = fromTop ? b.Top + d : b.Bottom - 1 - d;
+                if (y < 0 || y >= image.Height) break;
+                int valid = 0, dark = 0;
+                for (int x = xStart; x < xEnd; x += step)
+                {
+                    if (IsInsideAny(occluders, x, y)) continue;
+                    valid++;
+                    if (IsShadowPixel(image.GetUnchecked(x, y), darkThreshold, isWild)) dark++;
+                }
+                bool shadowed = valid >= 6 && dark * 100 >= valid * 65;
+                if (shadowed)
+                {
+                    inset = d + 1;
+                }
+                else if (d == 0)
+                {
+                    // Allow 1px anti-aliasing edge at row 0 if row 1 is shadowed.
+                    continue;
+                }
+                else
+                {
+                    break;
+                }
+            }
+            return inset;
+        }
+
+        private static int MeasureVerticalStrip(PixelImage image, Rectangle b, List<Rectangle>? occluders,
+            int maxInset, bool fromLeft, int darkThreshold, bool isWild)
+        {
+            int yStart = Math.Max(0, b.Top + b.Height * 15 / 100);
+            int yEnd = Math.Min(image.Height, b.Bottom - b.Height * 15 / 100);
+            int step = Math.Max(1, (yEnd - yStart) / 16);
+            int inset = 0;
+            for (int d = 0; d < maxInset; d++)
+            {
+                int x = fromLeft ? b.Left + d : b.Right - 1 - d;
+                if (x < 0 || x >= image.Width) break;
+                int valid = 0, dark = 0;
+                for (int y = yStart; y < yEnd; y += step)
+                {
+                    if (IsInsideAny(occluders, x, y)) continue;
+                    valid++;
+                    if (IsShadowPixel(image.GetUnchecked(x, y), darkThreshold, isWild)) dark++;
+                }
+                bool shadowed = valid >= 6 && dark * 100 >= valid * 65;
+                if (shadowed)
+                {
+                    inset = d + 1;
+                }
+                else if (d == 0)
+                {
+                    continue;
+                }
+                else
+                {
+                    break;
+                }
+            }
+            return inset;
+        }
+
+        private static bool IsShadowPixel(Rgb p, int darkThreshold, bool isWild)
+        {
+            if (p.Lightness >= darkThreshold) return false;
+            if (isWild)
+            {
+                int spread = Math.Max(p.Red, Math.Max(p.Green, p.Blue)) - Math.Min(p.Red, Math.Min(p.Green, p.Blue));
+                return spread <= 55;
+            }
+            // Reject vivid blue/green/red tile ink so glyph strokes are never treated as bevel shadow.
+            if (p.Blue - p.Red >= 22 && p.Blue - p.Green >= 10) return false;
+            if (p.Green - p.Red >= 18 && p.Green - p.Blue >= 20) return false;
+            if (p.Red - p.Green >= 32 && p.Red - p.Blue >= 32) return false;
+            return true;
+        }
+
+        private static bool IsInsideAny(List<Rectangle>? rects, int x, int y)
+        {
+            if (rects is null) return false;
+            for (int i = 0; i < rects.Count; i++)
+                if (rects[i].Contains(x, y)) return true;
+            return false;
         }
     }
 

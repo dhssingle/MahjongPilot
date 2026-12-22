@@ -9,7 +9,7 @@ namespace MahjongPilot.Recognition;
 internal static class FacePalette
 {
     public static List<Candidate> Find(PixelImage image, Rectangle area, Theme theme, int minWidth, int maxWidth,
-        CancellationToken token, bool recovery = false)
+        CancellationToken token, bool recovery = false, bool allowGold = true)
     {
         int width = area.Width, height = area.Height;
         var mask = new byte[width * height];
@@ -38,6 +38,7 @@ internal static class FacePalette
 
         var sum = Integral(mask, width, height);
         var result = new List<Candidate>();
+        var shrunken = new List<Rectangle>();
         var queue = new int[mask.Length];
         for (int y = 0; y < height; y++)
         {
@@ -62,11 +63,19 @@ internal static class FacePalette
                 }
 
                 int w = right - left + 1, h = bottom - top + 1;
-                if (w < minWidth || w > maxWidth || h < w * 1.16 || h > w * 1.62 || count < w * h * .38)
-                    continue;
-                var face = new Rectangle(area.X + left, area.Y + top, w, h);
-                if (!HasFrame(image, face, theme)) continue;
-                result.Add(new Candidate(face, FaceKind.Regular, true, 190));
+                if (w >= minWidth && w <= maxWidth && h >= w * 1.16 && h <= w * 1.62 && count >= w * h * .38)
+                {
+                    var face = new Rectangle(area.X + left, area.Y + top, w, h);
+                    if (HasFrame(image, face, theme))
+                        result.Add(new Candidate(face, FaceKind.Regular, true, 190));
+                }
+                else if (w >= Math.Max(12, minWidth * 2 / 3) && w <= maxWidth
+                    && h >= w * .85 && h <= w * 2.15 && count >= w * h * .40)
+                {
+                    var face = new Rectangle(area.X + left, area.Y + top, w, h);
+                    if (HasFrame(image, face, theme))
+                        shrunken.Add(face);
+                }
 
                 void Push(int index)
                 {
@@ -80,19 +89,147 @@ internal static class FacePalette
         {
             int nominal = result.Select(c => c.Bounds.Width).Order().ElementAt(result.Count / 2);
             double expectedHeight = nominal * 1.355;
+            int widthPad = Math.Max(4, (int)Math.Ceiling(nominal * .09));
+            double heightPad = Math.Max(5, nominal * .14);
+            int minW = nominal - widthPad, maxW = nominal + widthPad;
+            double minH = expectedHeight - heightPad, maxH = expectedHeight + heightPad;
             for (int i = 0; i < result.Count; i++)
             {
                 Rectangle b = result[i].Bounds;
+                // A tile clipped by an adjacent higher tile or bevel shadow shrinks below nominal;
+                // demote below MinimumShape (81) so all full tiles (including Lightning/Wild) place first.
+                if (b.Width < minW || b.Height < minH)
+                    result[i] = result[i] with { Shape = 75 };
                 // A tile sitting on bright gravel or next to another bright region can bleed
                 // beyond nominal dimensions. Demote it so exact-size frame/edge fits win.
-                if (Math.Abs(b.Width - nominal) > Math.Max(4, nominal * .09)
-                    || Math.Abs(b.Height - expectedHeight) > Math.Max(5, nominal * .14))
+                else if (b.Width > maxW || b.Height > maxH)
                     result[i] = result[i] with { Shape = 95 };
             }
+            for (int i = 0; i < shrunken.Count; i++)
+            {
+                Rectangle s = shrunken[i];
+                if (s.Width >= nominal * .62 && s.Width <= maxW
+                    && s.Height >= expectedHeight * .65 && s.Height <= maxH)
+                    result.Add(new Candidate(s, FaceKind.Regular, true, 75));
+            }
             byte[]? solidComponents = BuildOccupancyMask(area, result, 190);
+            FindBrightWilds(image, area, theme, nominal, expectedHeight, solidComponents, result, allowGold, token);
             RecoverFrames(sum, area, nominal, result, solidComponents, token, recovery);
         }
         return result;
+    }
+
+    private static void FindBrightWilds(PixelImage image, Rectangle area, Theme theme, int nominal, double expectedHeight,
+        byte[]? solidComponents, List<Candidate> result, bool allowGold, CancellationToken token)
+    {
+        int width = area.Width, height = area.Height;
+        if (width <= 0 || height <= 0) return;
+        int widthPad = Math.Max(4, (int)Math.Ceiling(nominal * .10));
+        double heightPad = Math.Max(5, nominal * .15);
+        int minW = (int)Math.Floor(nominal * .75), maxW = nominal + widthPad;
+        int minH = (int)Math.Floor(expectedHeight * .75), maxH = (int)Math.Ceiling(expectedHeight + heightPad);
+        bool inBounds = area.Left >= 0 && area.Top >= 0 && area.Right <= image.Width && area.Bottom <= image.Height;
+        var mask = new byte[width * height];
+        var queue = new int[mask.Length];
+
+        ReadOnlySpan<FaceKind> wildKinds = [FaceKind.Amber, FaceKind.Green];
+        for (int wi = 0; wi < wildKinds.Length; wi++)
+        {
+            FaceKind wildKind = wildKinds[wi];
+            Array.Clear(mask);
+            for (int y = 0; y < height; y++)
+            {
+                token.ThrowIfCancellationRequested();
+                int rowOff = y * width;
+                int iy = area.Y + y;
+                for (int x = 0; x < width; x++)
+                {
+                    int idx = rowOff + x;
+                    if (solidComponents is not null && solidComponents[idx] != 0) continue;
+                    Rgb p = inBounds ? image.GetUnchecked(area.X + x, iy) : image[area.X + x, iy];
+                    if (BoardReader.Classify(p, theme) == (wildKind, true))
+                        mask[idx] = 1;
+                }
+            }
+
+            for (int y = 0; y < height; y++)
+            {
+                token.ThrowIfCancellationRequested();
+                for (int x = 0; x < width; x++)
+                {
+                    int start = y * width + x;
+                    if (mask[start] == 0) continue;
+                    int count = 0, left = x, right = x, top = y, bottom = y;
+                    Push(start);
+                    for (int head = 0; head < count; head++)
+                    {
+                        int index = queue[head], px = index % width, py = index / width;
+                        left = Math.Min(left, px);
+                        right = Math.Max(right, px);
+                        top = Math.Min(top, py);
+                        bottom = Math.Max(bottom, py);
+                        if (px > 0) Push(index - 1);
+                        if (px + 1 < width) Push(index + 1);
+                        if (py > 0) Push(index - width);
+                        if (py + 1 < height) Push(index + width);
+                    }
+
+                    int w = right - left + 1, h = bottom - top + 1;
+                    if (w < minW || w > maxW || h < minH || h > maxH || count < w * h * .28)
+                        continue;
+                    var face = new Rectangle(area.X + left, area.Y + top, w, h);
+                    if (!HasWildFrame(image, face, theme, wildKind)) continue;
+                    if (!BoardReader.HasWildTileEdges(image, face)) continue;
+                    if (allowGold && wildKind == FaceKind.Amber && BoardReader.LooksLikeGoldFace(image, face))
+                        continue;
+                    result.Add(new Candidate(face, wildKind, true, 188));
+
+                    void Push(int index)
+                    {
+                        if (mask[index] == 0) return;
+                        mask[index] = 0;
+                        queue[count++] = index;
+                    }
+                }
+            }
+        }
+    }
+
+    private static bool HasWildFrame(PixelImage image, Rectangle face, Theme theme, FaceKind wildKind)
+    {
+        int w = face.Width, h = face.Height;
+        int topInset = h / 11, topRim = Math.Max(1, h / 22);
+        int sideInset = w / 10, sideRim = Math.Max(1, w / 22);
+        int top = 0, bottom = 0, left = 0, right = 0;
+        bool inBounds = face.Left >= 0 && face.Top >= 0 && face.Right <= image.Width && face.Bottom <= image.Height;
+        for (int i = 1; i <= 6; i++)
+        {
+            int x = face.X + w * i / 7, y = face.Y + h * i / 7;
+            if (inBounds)
+            {
+                if (BoardReader.Classify(image.GetUnchecked(x, face.Y + topInset), theme).Kind == wildKind
+                    || BoardReader.Classify(image.GetUnchecked(x, face.Y + topRim), theme).Kind == wildKind) top++;
+                if (BoardReader.Classify(image.GetUnchecked(x, face.Bottom - 1 - topInset), theme).Kind == wildKind
+                    || BoardReader.Classify(image.GetUnchecked(x, face.Bottom - 1 - topRim), theme).Kind == wildKind) bottom++;
+                if (BoardReader.Classify(image.GetUnchecked(face.X + sideInset, y), theme).Kind == wildKind
+                    || BoardReader.Classify(image.GetUnchecked(face.X + sideRim, y), theme).Kind == wildKind) left++;
+                if (BoardReader.Classify(image.GetUnchecked(face.Right - 1 - sideInset, y), theme).Kind == wildKind
+                    || BoardReader.Classify(image.GetUnchecked(face.Right - 1 - sideRim, y), theme).Kind == wildKind) right++;
+            }
+            else
+            {
+                if (BoardReader.Classify(image[x, face.Y + topInset], theme).Kind == wildKind
+                    || BoardReader.Classify(image[x, face.Y + topRim], theme).Kind == wildKind) top++;
+                if (BoardReader.Classify(image[x, face.Bottom - 1 - topInset], theme).Kind == wildKind
+                    || BoardReader.Classify(image[x, face.Bottom - 1 - topRim], theme).Kind == wildKind) bottom++;
+                if (BoardReader.Classify(image[face.X + sideInset, y], theme).Kind == wildKind
+                    || BoardReader.Classify(image[face.X + sideRim, y], theme).Kind == wildKind) left++;
+                if (BoardReader.Classify(image[face.Right - 1 - sideInset, y], theme).Kind == wildKind
+                    || BoardReader.Classify(image[face.Right - 1 - sideRim, y], theme).Kind == wildKind) right++;
+            }
+        }
+        int coveredSides = (top >= 2 ? 1 : 0) + (bottom >= 2 ? 1 : 0) + (left >= 2 ? 1 : 0) + (right >= 2 ? 1 : 0);
+        return coveredSides >= 3 && top + bottom + left + right >= 9;
     }
 
     internal static byte[]? BuildOccupancyMask(Rectangle area, List<Candidate> candidates, double minShape)
