@@ -3257,6 +3257,491 @@ public sealed class GameTests
         Assert.True(TileReader.IsConfidentWanTop(bestTop: 0.50f, secondTop: 0.45f, bestFine: 0.48f, dense: true));
     }
 
+    [Fact]
+    public void SixWanGlyphTriggersTallWanRankWhileOneWanBarDoesNot()
+    {
+        using var bmp = new Bitmap(58, 79);
+        using var g = Graphics.FromImage(bmp);
+        using var blue = new SolidBrush(Color.FromArgb(20, 40, 110));
+        var bounds = new Rectangle(0, 0, 58, 79);
+
+        // Single thin horizontal stroke (一萬) -> NOT tall.
+        g.Clear(Color.WhiteSmoke);
+        g.FillRectangle(blue, 14, 20, 30, 5);
+        Assert.False(TileReader.HasTallWanRank(new PixelImage(bmp), bounds));
+
+        // Top dot + horizontal bar + bottom legs (六萬) -> tall!
+        g.Clear(Color.WhiteSmoke);
+        g.FillRectangle(blue, 26, 10, 6, 5);
+        g.FillRectangle(blue, 12, 18, 34, 4);
+        g.FillRectangle(blue, 16, 26, 6, 6);
+        g.FillRectangle(blue, 36, 26, 6, 6);
+        Assert.True(TileReader.HasTallWanRank(new PixelImage(bmp), bounds));
+    }
+
+    [Fact]
+    public void AllTilesRecognizedAcrossFourDirectionShadowsAndOcclusions()
+    {
+        var templates = TileReader.LoadTemplatesForTest(Theme.Tranquility, large: false);
+        if (templates is null) return;
+        Assert.Equal(42, templates.Length);
+
+        const int tw = 74, th = 100;
+        const int tx = 110, ty = 110;
+        var tileRect = new Rectangle(tx, ty, tw, th);
+
+        static void DrawTemplate(Bitmap bmp, (string Name, FaceKind Kind, int Width, int Height, byte[] Rgb) tpl, Rectangle dst)
+        {
+            for (int y = 0; y < dst.Height; y++)
+            {
+                int sy = Math.Clamp((int)((y + 0.5) * tpl.Height / dst.Height), 0, tpl.Height - 1);
+                for (int x = 0; x < dst.Width; x++)
+                {
+                    int sx = Math.Clamp((int)((x + 0.5) * tpl.Width / dst.Width), 0, tpl.Width - 1);
+                    int idx = (sy * tpl.Width + sx) * 3;
+                    bmp.SetPixel(dst.X + x, dst.Y + y, Color.FromArgb(tpl.Rgb[idx], tpl.Rgb[idx + 1], tpl.Rgb[idx + 2]));
+                }
+            }
+        }
+
+        static void ApplyBevelShadow(Bitmap bmp, Rectangle dst, int dir)
+        {
+            int depthY = (int)Math.Round(dst.Height * 0.11);
+            int depthX = (int)Math.Round(dst.Width * 0.11);
+            if (dir == 0 || dir == 1) // Top or Bottom
+            {
+                for (int d = 0; d < depthY; d++)
+                {
+                    double mult = 0.42 + 0.30 * d / Math.Max(1, depthY - 1);
+                    int y = dir == 0 ? dst.Top + d : dst.Bottom - 1 - d;
+                    for (int x = dst.Left; x < dst.Right; x++)
+                    {
+                        Color c = bmp.GetPixel(x, y);
+                        bmp.SetPixel(x, y, Color.FromArgb(
+                            (int)(c.R * mult), (int)(c.G * mult), (int)(c.B * mult)));
+                    }
+                }
+            }
+            else // Left or Right
+            {
+                for (int d = 0; d < depthX; d++)
+                {
+                    double mult = 0.42 + 0.30 * d / Math.Max(1, depthX - 1);
+                    int x = dir == 2 ? dst.Left + d : dst.Right - 1 - d;
+                    for (int y = dst.Top; y < dst.Bottom; y++)
+                    {
+                        Color c = bmp.GetPixel(x, y);
+                        bmp.SetPixel(x, y, Color.FromArgb(
+                            (int)(c.R * mult), (int)(c.G * mult), (int)(c.B * mult)));
+                    }
+                }
+            }
+        }
+
+        string[] dirNames = ["Top", "Bottom", "Left", "Right"];
+        int cleanOk = 0, cleanWrong = 0;
+        int shadowOk = 0, shadowWrong = 0;
+        int occOk = 0, occWrong = 0;
+        int upperOk = 0, upperWrong = 0;
+        var issues = new List<string>();
+
+        using var bmp = new Bitmap(320, 320, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+        using var g = Graphics.FromImage(bmp);
+
+        // Suite 1: Clean baseline (42 tiles)
+        for (int i = 0; i < templates.Length; i++)
+        {
+            var tpl = templates[i];
+            g.Clear(Color.FromArgb(40, 65, 100));
+            DrawTemplate(bmp, tpl, tileRect);
+            var faces = new List<Face> { new(tileRect, tpl.Kind, true, [], 190) };
+            TileReader.Assign(new PixelImage(bmp), faces, Theme.Tranquility, TileStyle.Standard);
+            if (faces[0].Name == tpl.Name) cleanOk++;
+            else
+            {
+                if (faces[0].Name is not null) cleanWrong++;
+                issues.Add($"Clean {tpl.Name} -> {faces[0].Name ?? "<null>"}");
+            }
+        }
+
+        // Suite 2: 4-direction dark bevel shadow (42 x 4 = 168 cases)
+        for (int i = 0; i < templates.Length; i++)
+        {
+            var tpl = templates[i];
+            for (int dir = 0; dir < 4; dir++)
+            {
+                g.Clear(Color.FromArgb(40, 65, 100));
+                DrawTemplate(bmp, tpl, tileRect);
+                ApplyBevelShadow(bmp, tileRect, dir);
+                var faces = new List<Face> { new(tileRect, tpl.Kind, true, [], 182) };
+                TileReader.Assign(new PixelImage(bmp), faces, Theme.Tranquility, TileStyle.Standard);
+                if (faces[0].Name == tpl.Name) shadowOk++;
+                else
+                {
+                    if (faces[0].Name is not null) shadowWrong++;
+                    issues.Add($"Shadow-{dirNames[dir]} {tpl.Name} -> {faces[0].Name ?? "<null>"}");
+                }
+            }
+        }
+
+        // Suite 3: 4-direction adjacent higher-tile occlusion (14% overlap + 3px seam shadow, 42 x 4 = 168 cases)
+        int ovY = (int)Math.Round(th * 0.14);
+        int ovX = (int)Math.Round(tw * 0.14);
+        for (int i = 0; i < templates.Length; i++)
+        {
+            var tpl = templates[i];
+            var occTpl = templates[(i + 15) % templates.Length];
+            for (int dir = 0; dir < 4; dir++)
+            {
+                Rectangle occRect = dir switch
+                {
+                    0 => new Rectangle(tx, ty - th + ovY, tw, th),       // Top occluder
+                    1 => new Rectangle(tx, ty + th - ovY, tw, th),       // Bottom occluder
+                    2 => new Rectangle(tx - tw + ovX, ty, tw, th),       // Left occluder
+                    _ => new Rectangle(tx + tw - ovX, ty, tw, th)        // Right occluder
+                };
+
+                g.Clear(Color.FromArgb(40, 65, 100));
+                DrawTemplate(bmp, tpl, tileRect);
+                // 3px dark drop shadow cast by the higher occluder just past its seam
+                using (var seam = new SolidBrush(Color.FromArgb(65, 55, 50)))
+                {
+                    if (dir == 0) g.FillRectangle(seam, tileRect.Left, occRect.Bottom, tileRect.Width, 3);
+                    else if (dir == 1) g.FillRectangle(seam, tileRect.Left, occRect.Top - 3, tileRect.Width, 3);
+                    else if (dir == 2) g.FillRectangle(seam, occRect.Right, tileRect.Top, 3, tileRect.Height);
+                    else g.FillRectangle(seam, occRect.Left - 3, tileRect.Top, 3, tileRect.Height);
+                }
+                DrawTemplate(bmp, occTpl, occRect);
+
+                var faces = new List<Face>
+                {
+                    new(tileRect, tpl.Kind, true, [], 175),
+                    new(occRect, occTpl.Kind, true, [], 190)
+                };
+                TileReader.Assign(new PixelImage(bmp), faces, Theme.Tranquility, TileStyle.Standard);
+
+                if (faces[0].Name == tpl.Name) occOk++;
+                else
+                {
+                    if (faces[0].Name is not null) occWrong++;
+                    issues.Add($"Occl-{dirNames[dir]} {tpl.Name} -> {faces[0].Name ?? "<null>"}");
+                }
+                if (faces[1].Name == occTpl.Name) upperOk++;
+                else
+                {
+                    if (faces[1].Name is not null) upperWrong++;
+                    issues.Add($"Upper-{dirNames[dir]} {occTpl.Name} (over {tpl.Name}) -> {faces[1].Name ?? "<null>"}");
+                }
+            }
+        }
+
+        string summary = $"Clean={cleanOk}/42 (wrong={cleanWrong}), Shadow={shadowOk}/168 (wrong={shadowWrong}), " +
+            $"Occl={occOk}/168 (wrong={occWrong}), Upper={upperOk}/168 (wrong={upperWrong}). " +
+            (issues.Count > 0 ? "Issues: " + string.Join("; ", issues.Take(20)) : "");
+        Assert.True(cleanOk == 42 && cleanWrong == 0, summary);
+        Assert.True(shadowWrong == 0, summary);
+        Assert.True(occWrong == 0, summary);
+        Assert.True(upperOk == 168 && upperWrong == 0, summary);
+        Assert.True(shadowOk >= 164, summary);
+        Assert.True(occOk >= 160, summary);
+    }
+
+    [Fact]
+    public void RefineRegularBoundsHandlesLeftAndRightOcclusion()
+    {
+        using var bmp = new Bitmap(900, 620, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+        using (var g = Graphics.FromImage(bmp))
+        {
+            g.Clear(Color.FromArgb(40, 65, 100));
+            const int tw = 74, th = 100;
+
+            void DrawTile(int x, int y, Color inkColor, bool raised)
+            {
+                if (raised)
+                {
+                    using var bevel = new SolidBrush(Color.FromArgb(135, 78, 48));
+                    g.FillRectangle(bevel, x + 4, y + 4, tw + 2, th + 3);
+                }
+                using var face = new SolidBrush(Color.FromArgb(234, 234, 234));
+                g.FillRectangle(face, x, y, tw, th);
+                using var ink = new SolidBrush(inkColor);
+                g.FillEllipse(ink, x + 18, y + 24, 38, 50);
+            }
+
+            // Reference Shape=190 tiles so FacePalette establishes nominal 74x100 scale.
+            DrawTile(620, 140, Color.FromArgb(35, 125, 55), raised: true);
+            DrawTile(720, 140, Color.FromArgb(35, 125, 55), raised: true);
+
+            // Target lower-layer tile at (240, 260) with a raised tile overlapping its left edge by 10px.
+            DrawTile(240, 260, Color.FromArgb(180, 40, 40), raised: false);
+            DrawTile(176, 256, Color.FromArgb(35, 75, 155), raised: true);
+
+            // Partner tile elsewhere on the board with a raised tile overlapping its right edge by 10px.
+            DrawTile(440, 260, Color.FromArgb(180, 40, 40), raised: false);
+            DrawTile(504, 256, Color.FromArgb(35, 75, 155), raised: true);
+        }
+
+        var boardRect = new Rectangle(0, 80, 900, 520);
+        BoardView board = new BoardReader().Read(new PixelImage(bmp), boardRect, Theme.Tranquility, TileStyle.Standard, default);
+        Move[] moves = MovePlanner.Find(board, GameMode.LightningTiles, default, boardArea: boardRect);
+        Assert.Contains(moves, m =>
+            (Math.Abs(m.A.X - 277) <= 16 && Math.Abs(m.A.Y - 310) <= 16 && Math.Abs(m.B.X - 477) <= 16 && Math.Abs(m.B.Y - 310) <= 16)
+            || (Math.Abs(m.B.X - 277) <= 16 && Math.Abs(m.B.Y - 310) <= 16 && Math.Abs(m.A.X - 477) <= 16 && Math.Abs(m.A.Y - 310) <= 16));
+    }
+
+    [Fact]
+    public void ShrunkenBrightTileFromLeftShadowAndBottomOcclusionIsDetectedAndPaired()
+    {
+        using var bmp = new Bitmap(900, 620, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+        using (var g = Graphics.FromImage(bmp))
+        {
+            g.Clear(Color.FromArgb(40, 65, 100));
+            const int tw = 74, th = 100;
+
+            void DrawTile(int x, int y, Color inkColor, bool raised, bool leftShadow = false)
+            {
+                if (raised)
+                {
+                    using var bevel = new SolidBrush(Color.FromArgb(135, 78, 48));
+                    g.FillRectangle(bevel, x + 4, y + 4, tw + 2, th + 3);
+                }
+                using var face = new SolidBrush(Color.FromArgb(234, 234, 234));
+                g.FillRectangle(face, x, y, tw, th);
+                if (leftShadow)
+                {
+                    using var sh = new SolidBrush(Color.FromArgb(95, 85, 80));
+                    g.FillRectangle(sh, x, y, 15, th);
+                }
+                using var ink = new SolidBrush(inkColor);
+                g.FillRectangle(ink, x + 20, y + 20, 34, 12);
+                g.FillRectangle(ink, x + 28, y + 42, 18, 36);
+            }
+
+            // Reference Shape=190 tiles so FacePalette establishes nominal 74x100 scale.
+            DrawTile(620, 140, Color.FromArgb(35, 125, 55), raised: true);
+            DrawTile(720, 140, Color.FromArgb(35, 125, 55), raised: true);
+
+            // Target lower-layer tile at (240, 260) with BOTH a 15px left bevel shadow (shrinking width to 59 < 74-9)
+            // AND a raised tile overlapping its bottom 14px (shrinking height to 86).
+            DrawTile(240, 260, Color.FromArgb(180, 40, 40), raised: false, leftShadow: true);
+            DrawTile(226, 346, Color.FromArgb(35, 75, 155), raised: true);
+
+            // Clean partner tile at (460, 260).
+            DrawTile(460, 260, Color.FromArgb(180, 40, 40), raised: true);
+        }
+
+        var boardRect = new Rectangle(0, 80, 900, 520);
+        BoardView board = new BoardReader().Read(new PixelImage(bmp), boardRect, Theme.Tranquility, TileStyle.Standard, default);
+        Face? recovered = board.Faces.FirstOrDefault(f =>
+            f.Available && Math.Abs(f.Center.X - 277) <= 14 && Math.Abs(f.Center.Y - 310) <= 14);
+        Assert.NotNull(recovered);
+        Assert.InRange(recovered!.Bounds.Width, 70, 78);
+        Assert.InRange(recovered.Bounds.Height, 96, 104);
+
+        Move[] moves = MovePlanner.Find(board, GameMode.LightningTiles, default, boardArea: boardRect);
+        Assert.Contains(moves, m =>
+            (Math.Abs(m.A.X - 277) <= 16 && Math.Abs(m.A.Y - 310) <= 16 && Math.Abs(m.B.X - 497) <= 16 && Math.Abs(m.B.Y - 310) <= 16)
+            || (Math.Abs(m.B.X - 277) <= 16 && Math.Abs(m.B.Y - 310) <= 16 && Math.Abs(m.A.X - 497) <= 16 && Math.Abs(m.A.Y - 310) <= 16));
+    }
+
+    [Fact]
+    public void BrightSeasonBelowDimmedRegularTileIsNotShadowedBySeamPhantom()
+    {
+        using var bmp = new Bitmap(900, 620, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+        using (var g = Graphics.FromImage(bmp))
+        {
+            g.Clear(Color.FromArgb(40, 65, 100));
+            const int tw = 60, th = 82;
+
+            void DrawRegular(int x, int y, bool bright, Color inkColor)
+            {
+                using var face = new SolidBrush(bright ? Color.FromArgb(234, 234, 234) : Color.FromArgb(142, 142, 142));
+                g.FillRectangle(face, x, y, tw, th);
+                using var ink = new SolidBrush(inkColor);
+                g.FillEllipse(ink, x + 16, y + 20, 28, 38);
+            }
+
+            void DrawSeason(int x, int y, Color artColor)
+            {
+                using var bevel = new SolidBrush(Color.FromArgb(130, 72, 36));
+                g.FillRectangle(bevel, x + 3, y + 3, tw + 2, th + 3);
+                using var amber = new SolidBrush(Color.FromArgb(244, 160, 60));
+                g.FillRectangle(amber, x, y, tw, th);
+                using var art = new SolidBrush(artColor);
+                g.FillEllipse(art, x + 16, y + 24, 28, 32);
+            }
+
+            // Reference bright tiles to establish 60x82 nominal scale.
+            DrawRegular(120, 140, bright: true, Color.FromArgb(35, 125, 55));
+            DrawRegular(200, 140, bright: true, Color.FromArgb(35, 125, 55));
+
+            // Dimmed regular tile directly above a raised bright Amber season tile (slight vertical overlap).
+            DrawRegular(360, 200, bright: false, Color.FromArgb(45, 45, 70));
+            DrawSeason(358, 274, Color.FromArgb(40, 130, 35));
+
+            // Partner bright Amber season tile elsewhere on the board.
+            DrawSeason(580, 200, Color.FromArgb(25, 80, 165));
+        }
+
+        var boardRect = new Rectangle(0, 80, 900, 520);
+        BoardView board = new BoardReader().Read(new PixelImage(bmp), boardRect,
+            Theme.Tranquility, TileStyle.Standard, default, allowGold: false);
+
+        Face[] brightAmbers = board.Faces.Where(f => f.Kind == FaceKind.Amber && f.Available).ToArray();
+        Assert.Equal(2, brightAmbers.Length);
+        Assert.DoesNotContain(board.Faces, f => f.Kind == FaceKind.Regular && Math.Abs(f.Bounds.X - 358) <= 12 && f.Bounds.Y is >= 235 and <= 295);
+
+        Move[] moves = MovePlanner.Find(board, GameMode.MatchAttack, default, boardArea: boardRect);
+        Assert.Contains(moves, m => m.First.Kind == FaceKind.Amber && m.Second.Kind == FaceKind.Amber && m.Distance <= 0.10);
+    }
+
+    [Fact]
+    public void TemplateArbitrationScoresRealTileFarAboveSeamPhantom()
+    {
+        var templates = TileReader.LoadTemplatesForTest(Theme.Tranquility, large: false);
+        if (templates is null) return;
+        var oneDot = templates.First(t => t.Name == "一筒");
+        var spring = templates.First(t => t.Name == "春");
+
+        const int tw = 60, th = 82;
+        using var bmp = new Bitmap(260, 300, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+        using (var g = Graphics.FromImage(bmp))
+            g.Clear(Color.FromArgb(40, 65, 100));
+
+        static void Blit(Bitmap b, (string Name, FaceKind Kind, int Width, int Height, byte[] Rgb) tpl, Rectangle dst, double mult)
+        {
+            for (int y = 0; y < dst.Height; y++)
+            {
+                int sy = Math.Clamp((int)((y + 0.5) * tpl.Height / dst.Height), 0, tpl.Height - 1);
+                for (int x = 0; x < dst.Width; x++)
+                {
+                    int sx = Math.Clamp((int)((x + 0.5) * tpl.Width / dst.Width), 0, tpl.Width - 1);
+                    int idx = (sy * tpl.Width + sx) * 3;
+                    b.SetPixel(dst.X + x, dst.Y + y, Color.FromArgb(
+                        (int)(tpl.Rgb[idx] * mult), (int)(tpl.Rgb[idx + 1] * mult), (int)(tpl.Rgb[idx + 2] * mult)));
+                }
+            }
+        }
+
+        // Dimmed 一筒 above bright 春 (overlapping seam).
+        Blit(bmp, oneDot, new Rectangle(90, 60, tw, th), 0.62);
+        Blit(bmp, spring, new Rectangle(88, 134, tw, th), 1.0);
+
+        var img = new PixelImage(bmp);
+        float realSpring = TileReader.QuickTemplateScore(img, new Rectangle(88, 134, tw, th), FaceKind.Amber, Theme.Tranquility, TileStyle.Standard);
+        float seamPhantom = TileReader.QuickTemplateScore(img, new Rectangle(86, 112, tw + 4, th + 6), FaceKind.Regular, Theme.Tranquility, TileStyle.Standard);
+
+        Assert.True(realSpring >= 0.70f, $"Expected real Spring >= 0.70, got {realSpring:0.000}");
+        Assert.True(seamPhantom < 0.45f, $"Expected seam phantom < 0.45, got {seamPhantom:0.000}");
+        Assert.True(realSpring >= seamPhantom + 0.25f, $"Expected gap >= 0.25, got real={realSpring:0.000} vs phantom={seamPhantom:0.000}");
+    }
+
+    [Fact]
+    public void ResidualTemplateScanRecoversTwoSideOccludedTileWithZeroPhantoms()
+    {
+        var templates = TileReader.LoadTemplatesForTest(Theme.Tranquility, large: false);
+        if (templates is null) return;
+        var sixWan = templates.First(t => t.Name == "六萬");
+        var leftOcc = templates.First(t => t.Name == "夏");
+        var botOcc = templates.First(t => t.Name == "發");
+
+        const int tw = 74, th = 100;
+        var targetRect = new Rectangle(240, 160, tw, th);
+        var leftRect = new Rectangle(240 - tw + 12, 156, tw, th);
+        var botRect = new Rectangle(232, 160 + th - 15, tw, th);
+
+        using var bmp = new Bitmap(560, 420, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+        using (var g = Graphics.FromImage(bmp))
+            g.Clear(Color.FromArgb(40, 65, 100));
+
+        static void Blit(Bitmap b, (string Name, FaceKind Kind, int Width, int Height, byte[] Rgb) tpl, Rectangle dst)
+        {
+            for (int y = 0; y < dst.Height; y++)
+            {
+                int sy = Math.Clamp((int)((y + 0.5) * tpl.Height / dst.Height), 0, tpl.Height - 1);
+                for (int x = 0; x < dst.Width; x++)
+                {
+                    int sx = Math.Clamp((int)((x + 0.5) * tpl.Width / dst.Width), 0, tpl.Width - 1);
+                    int idx = (sy * tpl.Width + sx) * 3;
+                    b.SetPixel(dst.X + x, dst.Y + y, Color.FromArgb(tpl.Rgb[idx], tpl.Rgb[idx + 1], tpl.Rgb[idx + 2]));
+                }
+            }
+        }
+
+        Blit(bmp, sixWan, targetRect);
+        Blit(bmp, leftOcc, leftRect);
+        Blit(bmp, botOcc, botRect);
+
+        var img = new PixelImage(bmp);
+        var boardArea = new Rectangle(0, 40, 560, 360);
+        var area = Rectangle.Inflate(boardArea, -8, -8);
+        var existing = new List<Face>
+        {
+            new(leftRect, FaceKind.Amber, true, [], 188) { Name = "夏" },
+            new(botRect, FaceKind.Regular, true, [], 190) { Name = "發" }
+        };
+
+        List<Face> recovered = TileReader.ScanResidualTiles(img, area, boardArea, tw, th, existing,
+            Theme.Tranquility, TileStyle.Standard, allowGold: false, default);
+
+        Assert.Single(recovered);
+        Assert.Equal("六萬", recovered[0].Name);
+        Assert.True(recovered[0].Available);
+        Assert.InRange(Math.Abs(recovered[0].Center.X - (targetRect.X + tw / 2)), 0, 5);
+        Assert.InRange(Math.Abs(recovered[0].Center.Y - (targetRect.Y + th / 2)), 0, 5);
+    }
+
+    [Fact]
+    public void LocalUnresolvedScreenshotsRegressionSuite()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "mahjong-sweep", "unresolved");
+        if (!Directory.Exists(dir)) return;
+
+        var reader = new BoardReader();
+
+        string springShot = Path.Combine(dir, "unresolved-20260331-134818-180.png");
+        if (File.Exists(springShot))
+        {
+            using var bmp = new Bitmap(springShot);
+            var img = new PixelImage(bmp);
+            var area = new Rectangle(0, (int)(bmp.Height * 0.14), bmp.Width, (int)(bmp.Height * 0.72));
+            foreach (bool rec in new[] { false, true })
+            {
+                BoardView board = reader.Read(img, area, Theme.Tranquility, TileStyle.Standard, default, recovery: rec, allowGold: false);
+                Move[] moves = MovePlanner.Find(board, GameMode.MatchAttack, default, boardArea: area);
+                Assert.Contains(moves, m => m.First.Kind == FaceKind.Amber && m.Second.Kind == FaceKind.Amber && m.Distance <= 0.10);
+                Assert.DoesNotContain(board.Faces, f => f.Kind == FaceKind.Regular && Math.Abs(f.Bounds.X - 553) <= 8 && Math.Abs(f.Bounds.Y - 326) <= 8);
+            }
+        }
+
+        string sixWanShot = Path.Combine(dir, "unresolved-20261130-174032-085.png");
+        if (File.Exists(sixWanShot))
+        {
+            using var bmp = new Bitmap(sixWanShot);
+            var img = new PixelImage(bmp);
+            var area = new Rectangle(0, (int)(bmp.Height * 0.14), bmp.Width, (int)(bmp.Height * 0.72));
+            var counters = LightningReader.ReadCounters(img, (int)(bmp.Height * 0.145), new GameTextReader(), default);
+            foreach (bool rec in new[] { false, true })
+            {
+                BoardView board = reader.Read(img, area, Theme.Tranquility, TileStyle.Standard, default, lightning: counters, recovery: rec, allowGold: false);
+                Move[] moves = MovePlanner.Find(board, GameMode.LightningTiles, default, boardArea: area);
+                Assert.Contains(moves, m => m.First.Name == "六萬" && m.Second.Name == "六萬" && m.Distance <= 0.08);
+            }
+        }
+
+        string wanShot = Path.Combine(dir, "unresolved-20261221-164841-054.png");
+        if (File.Exists(wanShot))
+        {
+            using var bmp = new Bitmap(wanShot);
+            var img = new PixelImage(bmp);
+            var area = new Rectangle(0, 0, bmp.Width, bmp.Height);
+            BoardView board = reader.Read(img, area, Theme.Tranquility, TileStyle.Standard, default, allowGold: false);
+            Move[] moves = MovePlanner.Find(board, GameMode.MatchAttack, default, boardArea: area);
+            Assert.Contains(moves, m => m.First.Name == "五萬" && m.Second.Name == "五萬" && m.Distance <= 0.08);
+            Assert.Contains(moves, m => m.First.Name == "三萬" && m.Second.Name == "三萬" && m.Distance <= 0.08);
+        }
+    }
+
     private static Face MakeFace(int x, FaceKind kind, bool available, float[] pattern)
         => new(new Rectangle(x, 200, 40, 54), kind, available, pattern, 100);
 }
