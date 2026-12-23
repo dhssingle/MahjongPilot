@@ -3740,6 +3740,320 @@ public sealed class GameTests
             Assert.Contains(moves, m => m.First.Name == "五萬" && m.Second.Name == "五萬" && m.Distance <= 0.08);
             Assert.Contains(moves, m => m.First.Name == "三萬" && m.Second.Name == "三萬" && m.Distance <= 0.08);
         }
+
+        string mar07Score = Path.Combine(dir, "unresolved-20260331-090559-768.png");
+        if (File.Exists(mar07Score))
+        {
+            using var bmp = new Bitmap(mar07Score);
+            var img = new PixelImage(bmp);
+            var area = new Rectangle(0, (int)(bmp.Height * 0.14), bmp.Width, (int)(bmp.Height * 0.72));
+            BoardView board = reader.Read(img, area, Theme.Tranquility, TileStyle.Standard, default, allowGold: false);
+            Move[] moves = MovePlanner.Find(board, GameMode.ScoreAttack, default, boardArea: area);
+            Assert.Contains(moves, m => m.First.Name == "三萬" && m.Second.Name == "三萬" && m.Distance <= 0.08);
+        }
+
+        string modalShot = Path.Combine(dir, "unresolved-20260331-221858-781.png");
+        if (File.Exists(modalShot))
+        {
+            using var bmp = new Bitmap(modalShot);
+            var img = new PixelImage(bmp);
+            Assert.Null(new HudReader().Read(img, GameMode.MatchAttack, default));
+            GameScreen screen = GameScreen.Read(new GameTextReader(), img, default);
+            Assert.Equal(GameMode.GoldenTiles, screen.StartChallengeMode());
+        }
+
+        string mar07LiveThreeWan = Path.Combine(dir, "unresolved-20260331-095832-951.png");
+        if (File.Exists(mar07LiveThreeWan))
+        {
+            using var bmp = new Bitmap(mar07LiveThreeWan);
+            var img = new PixelImage(bmp);
+            var area = new Rectangle(0, (int)(bmp.Height * 0.14), bmp.Width, (int)(bmp.Height * 0.72));
+            BoardView board = reader.Read(img, area, Theme.Tranquility, TileStyle.Standard, default, allowGold: false);
+            Move[] moves = MovePlanner.Find(board, GameMode.ScoreAttack, default, boardArea: area);
+            Assert.Contains(moves, m => !m.Uncertain && m.First.Name == "三萬" && m.Second.Name == "三萬" && m.Distance <= 0.08);
+        }
+
+        string mar07LiveFlower = Path.Combine(dir, "unresolved-20260331-095929-561.png");
+        if (File.Exists(mar07LiveFlower))
+        {
+            using var bmp = new Bitmap(mar07LiveFlower);
+            var img = new PixelImage(bmp);
+            var area = new Rectangle(0, (int)(bmp.Height * 0.14), bmp.Width, (int)(bmp.Height * 0.72));
+            BoardView board = reader.Read(img, area, Theme.Tranquility, TileStyle.Standard, default, allowGold: false);
+            Move[] moves = MovePlanner.Find(board, GameMode.ScoreAttack, default, boardArea: area);
+            Assert.Contains(moves, m => !m.Uncertain && m.First.Kind == FaceKind.Green && m.Second.Kind == FaceKind.Green && m.Distance <= 0.10);
+            Assert.Contains(board.Faces, f => f.Available && f.Name == "三萬" && Math.Abs(f.Bounds.X - 1057) <= 8);
+        }
+    }
+
+    [Fact]
+    public void ClassifySimpleWanSeparatesOneTwoThreeFromEachOtherAndOtherWanTiles()
+    {
+        var templates = TileReader.LoadTemplatesForTest(Theme.Tranquility, large: false);
+        if (templates is null) return;
+
+        foreach (var (name, _, w, h, rgb) in templates)
+        {
+            if (!name.EndsWith('萬')) continue;
+            using var bmp = new Bitmap(w, h);
+            for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+            {
+                int i = (y * w + x) * 3;
+                bmp.SetPixel(x, y, Color.FromArgb(rgb[i], rgb[i + 1], rgb[i + 2]));
+            }
+            string? classified = TileReader.ClassifySimpleWan(new PixelImage(bmp), new Rectangle(0, 0, w, h));
+            string? expected = name is "一萬" or "二萬" or "三萬" ? name : null;
+            Assert.Equal(expected, classified);
+        }
+    }
+
+    [Fact]
+    public void SuspectBlockedPairsSkipsSandwichedAndConflictingNamedDarkTiles()
+    {
+        var pat = new float[22 * 28 * 3];
+        // Sandwiched dark tile between left (x=40) and right (x=120) neighbors.
+        var leftNeighbor = MakeFace(40, FaceKind.Regular, true, pat) with { Name = "白", NameScore = .90f };
+        var sandwichedDark = MakeFace(80, FaceKind.Regular, false, pat) with { Name = "白", NameScore = .90f };
+        var rightNeighbor = MakeFace(120, FaceKind.Regular, true, pat) with { Name = "東", NameScore = .90f };
+        // Isolated dark tile with a conflicting name.
+        var isolatedOther = MakeFace(240, FaceKind.Regular, false, pat) with { Name = "七筒", NameScore = .90f };
+
+        Move[] moves = MovePlanner.Find(
+            new BoardView(Theme.Tranquility, [leftNeighbor, sandwichedDark, rightNeighbor, isolatedOther], 40),
+            GameMode.ScoreAttack, default, recovery: true);
+
+        Assert.DoesNotContain(moves, m => m.First == sandwichedDark || m.Second == sandwichedDark);
+        Assert.DoesNotContain(moves, m => m.First == isolatedOther || m.Second == isolatedOther);
+    }
+
+    [Fact]
+    public void DeadEndMemoryCompactsStateCandidatesAndSkipsRedundantWrites()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"mahjong-compact-{Guid.NewGuid():N}.json");
+        try
+        {
+            Rectangle area = new(0, 0, 800, 600);
+            float[] pat = new float[22 * 28 * 3];
+            Face a = MakeFace(60, FaceKind.Regular, true, pat) with { Name = "一萬", NameScore = .95f };
+            Face b = MakeFace(160, FaceKind.Regular, true, pat) with { Name = "一萬", NameScore = .95f };
+            var board = new BoardView(Theme.Tranquility, [a, b], 40);
+            var move = new Move(a, b, .04, false, 2);
+
+            var memory = new DeadEndMemory(path);
+            string state = memory.ObserveState(board, area, GameMode.DailyClassic);
+            memory.RecordCandidates(state, [move], board, area, GameMode.DailyClassic);
+            memory.RecordMoveOutcome(state, move, board, area, confirmed: true, GameMode.DailyClassic);
+
+            // Repeat identical calls should not alter state or re-bloat the file.
+            string jsonBefore = File.ReadAllText(path);
+            memory.ObserveState(board, area, GameMode.DailyClassic);
+            memory.RecordCandidates(state, [move], board, area, GameMode.DailyClassic);
+            memory.RecordMoveOutcome(state, move, board, area, confirmed: true, GameMode.DailyClassic);
+            string jsonAfter = File.ReadAllText(path);
+            Assert.Equal(jsonBefore, jsonAfter);
+
+            // StateCandidates values must store compact MoveKey, not repeat full stateKey.
+            using (var doc = System.Text.Json.JsonDocument.Parse(jsonAfter))
+            {
+                var arr = doc.RootElement.GetProperty("StateCandidates").GetProperty(state);
+                Assert.Equal(1, arr.GetArrayLength());
+                string cand = arr[0].GetString()!;
+                Assert.DoesNotContain(state, cand, StringComparison.Ordinal);
+                Assert.StartsWith("DailyClassic|", cand, StringComparison.Ordinal);
+            }
+
+            // Legacy full-edge StateCandidates entries must compact automatically on reload + save.
+            string legacyEdge = memory.EdgeKeyFor(state, move, 40, area, GameMode.DailyClassic);
+            var jsonOpts = new System.Text.Json.JsonSerializerOptions
+            {
+                TypeInfoResolver = new System.Text.Json.Serialization.Metadata.DefaultJsonTypeInfoResolver()
+            };
+            string legacyJson = System.Text.Json.JsonSerializer.Serialize(new
+            {
+                ObservedStates = new[] { state },
+                FailedEdges = Array.Empty<string>(),
+                ConfirmedEdges = Array.Empty<string>(),
+                StateCandidates = new Dictionary<string, string[]> { [state] = [legacyEdge] },
+                FailedChoices = Array.Empty<string>(),
+                SearchFrontier = Array.Empty<string>(),
+                SearchRoute = Array.Empty<string>()
+            }, jsonOpts);
+            File.WriteAllText(path, legacyJson);
+            var reloaded = DeadEndMemory.Load(path);
+            reloaded.Save();
+            using (var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(path)))
+            {
+                string compacted = doc.RootElement.GetProperty("StateCandidates").GetProperty(state)[0].GetString()!;
+                Assert.DoesNotContain(state, compacted, StringComparison.Ordinal);
+                Assert.StartsWith("DailyClassic|", compacted, StringComparison.Ordinal);
+            }
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void CanPairAcrossStaggeredOverlapAllowsHorizontalAdjacentLayerAndRejectsStacks()
+    {
+        var left = new Face(new Rectangle(485, 542, 58, 78), FaceKind.Regular, true, [], 190);
+        var rightAdj = new Face(new Rectangle(528, 557, 58, 78), FaceKind.Regular, true, [], 190);
+        var stacked = new Face(new Rectangle(495, 552, 58, 78), FaceKind.Regular, true, [], 190);
+
+        Assert.True(MovePlanner.CanPairAcrossStaggeredOverlap(left, rightAdj, 58));
+        Assert.False(MovePlanner.CanPairAcrossStaggeredOverlap(left, stacked, 58));
+    }
+
+    [Fact]
+    public void LooksLikeGoldFaceToleratesSingleEngravedPointAndRejectsAmberSeason()
+    {
+        using var goldBmp = new Bitmap(80, 100);
+        using (var g = Graphics.FromImage(goldBmp))
+        {
+            g.Clear(Color.FromArgb(245, 212, 95));
+            // Dark engraved line right at c4 (0.56, 0.09) => (44, 9)
+            using var brush = new SolidBrush(Color.FromArgb(165, 107, 15));
+            g.FillRectangle(brush, 38, 5, 14, 10);
+        }
+        Assert.True(BoardReader.LooksLikeGoldFace(new PixelImage(goldBmp), new Rectangle(0, 0, 80, 100)));
+
+        using var amberBmp = new Bitmap(80, 100);
+        using (var g = Graphics.FromImage(amberBmp))
+            g.Clear(Color.FromArgb(244, 155, 60));
+        Assert.False(BoardReader.LooksLikeGoldFace(new PixelImage(amberBmp), new Rectangle(0, 0, 80, 100)));
+    }
+
+    [Fact]
+    public void KnownBoardModelIgnoresSingleFrameGhostAndTileWidthJitter()
+    {
+        var area = new Rectangle(0, 0, 1480, 800);
+        Face Make(int x, int y, int w, FaceKind kind, string? name = null)
+            => new(new Rectangle(x, y, w, (int)Math.Round(w * 1.35)), kind, true, [], 190)
+            {
+                Name = name,
+                NameScore = name is null ? 0f : .95f
+            };
+
+        var left1 = Make(200, 360, 60, FaceKind.Regular, "一萬");
+        var left2 = Make(280, 360, 60, FaceKind.Regular, "一萬");
+        var farRight = Make(1120, 360, 60, FaceKind.Regular, "九筒");
+
+        var model = new KnownBoardModel();
+        var run = model.StartRun();
+
+        var initBoard = new BoardView(Theme.Tranquility, [left1, left2, farRight], 60);
+        run.ObserveBoard(initBoard, area, GameMode.GoldenTiles);
+        Assert.Equal(3, model.Tiles.Count);
+
+        // Confirm a move so RemovedIds is non-empty.
+        run.RecordConfirmedMove(new Move(left1, left2, .05, false, 0), initBoard, area);
+
+        // Frame 1: TileWidth jitters +10% (60 -> 66) AND a mid-flight ghost Gold tile appears in bottom-right corridor,
+        // plus a genuinely stationary missed tile appears at (520, 260).
+        var farRightJitter = Make(1120, 360, 66, FaceKind.Regular, "九筒");
+        var flyingGhostGold = Make(1210, 690, 66, FaceKind.Gold);
+        var missedStationary = Make(520, 260, 66, FaceKind.Regular, "東");
+        run.ObserveBoard(new BoardView(Theme.Tranquility, [farRightJitter, flyingGhostGold, missedStationary], 66), area, GameMode.GoldenTiles);
+
+        // Neither the jittered outer tile nor the single-frame flying ghost should be added!
+        Assert.Equal(3, model.Tiles.Count);
+        Assert.DoesNotContain(model.Tiles, t => t.Kind == FaceKind.Gold);
+
+        // Frame 2: flying ghost is gone, while the stationary missed tile persists -> stationary tile is confirmed.
+        run.ObserveBoard(new BoardView(Theme.Tranquility, [farRightJitter, missedStationary], 66), area, GameMode.GoldenTiles);
+        Assert.Equal(4, model.Tiles.Count);
+        Assert.Contains(model.Tiles, t => t.Name == "東");
+        Assert.DoesNotContain(model.Tiles, t => t.Kind == FaceKind.Gold);
+        Assert.Single(model.Tiles, t => t.Name == "九筒");
+    }
+
+    [Fact]
+    public void OfflineDealSolverGoldenTilesTargetsRemainingPairsEvenWithExtraOddGoldTile()
+    {
+        var model = new KnownBoardModel();
+        // 4 reachable Gold tiles (2 pairs) + 1 extra unreachable odd Gold tile (covered by a singleton regular tile).
+        model.Tiles.Add(new KnownTile { Id = 0, NormX = -2, NormY = 0, Kind = FaceKind.Gold, ConfirmedPlayable = true });
+        model.Tiles.Add(new KnownTile { Id = 1, NormX = -1, NormY = 0, Kind = FaceKind.Gold, ConfirmedPlayable = true });
+        model.Tiles.Add(new KnownTile { Id = 2, NormX = 1, NormY = 0, Kind = FaceKind.Gold, ConfirmedPlayable = true });
+        model.Tiles.Add(new KnownTile { Id = 3, NormX = 2, NormY = 0, Kind = FaceKind.Gold, ConfirmedPlayable = true });
+        model.Tiles.Add(new KnownTile { Id = 4, NormX = 5, NormY = 2, Kind = FaceKind.Regular, Name = "東", NameScore = .95f, ConfirmedPlayable = true });
+        model.Tiles.Add(new KnownTile { Id = 5, NormX = 5, NormY = 2, Kind = FaceKind.Gold, CoveredBy = [4], ConfirmedPlayable = false });
+
+        OfflinePlan? plan = OfflineDealSolver.Solve(
+            model,
+            Mask192.Empty,
+            GameMode.GoldenTiles,
+            goldenRemainingPairs: 2);
+
+        Assert.NotNull(plan);
+        Assert.True(plan!.UnlockedAllDeadEnds);
+        Assert.Equal(4, plan.ClearedMustClearCount);
+        Assert.Equal(4, plan.TotalMustClearCount);
+        Assert.Equal(2, plan.Steps.Length);
+    }
+
+    [Fact]
+    public void OfflineDealSolverScoreAttackPrefersLongerSameSuitComboStreak()
+    {
+        var model = new KnownBoardModel();
+        // 3 pairs of Character (一萬, 二萬, 三萬) and 3 pairs of Dot (一筒, 二筒, 三筒), all free.
+        string[] names = ["一筒", "一筒", "二筒", "二筒", "三筒", "三筒", "一萬", "一萬", "二萬", "二萬", "三萬", "三萬"];
+        for (int i = 0; i < names.Length; i++)
+        {
+            model.Tiles.Add(new KnownTile
+            {
+                Id = i,
+                NormX = -5 + i * 2,
+                NormY = 0,
+                Kind = FaceKind.Regular,
+                Name = names[i],
+                NameScore = .95f,
+                ConfirmedPlayable = true
+            });
+        }
+
+        OfflinePlan? plan = OfflineDealSolver.Solve(
+            model,
+            Mask192.Empty,
+            GameMode.ScoreAttack,
+            initialScoreSuit: MovePlanner.SuitGroup.Character,
+            initialScoreStreak: 1);
+
+        Assert.NotNull(plan);
+        Assert.Equal(6, plan!.Steps.Length);
+        // First 3 steps must continue the active Character suit chain consecutively.
+        for (int s = 0; s < 3; s++)
+        {
+            var tA = model.Tiles[plan.Steps[s].FirstId];
+            var tB = model.Tiles[plan.Steps[s].SecondId];
+            Assert.Equal(MovePlanner.SuitGroup.Character, MovePlanner.ClassifySuitByName(tA.Name, tA.Kind));
+            Assert.Equal(MovePlanner.SuitGroup.Character, MovePlanner.ClassifySuitByName(tB.Name, tB.Kind));
+        }
+        // Remaining 3 steps must chain Dot consecutively.
+        for (int s = 3; s < 6; s++)
+        {
+            var tA = model.Tiles[plan.Steps[s].FirstId];
+            var tB = model.Tiles[plan.Steps[s].SecondId];
+            Assert.Equal(MovePlanner.SuitGroup.Dot, MovePlanner.ClassifySuitByName(tA.Name, tA.Kind));
+            Assert.Equal(MovePlanner.SuitGroup.Dot, MovePlanner.ClassifySuitByName(tB.Name, tB.Kind));
+        }
+    }
+
+    [Fact]
+    public void MovePlannerClassifySuitUsesRecognizedTileName()
+    {
+        Face Named(string name, FaceKind kind = FaceKind.Regular)
+            => new(new Rectangle(0, 0, 50, 68), kind, true, [], 190) { Name = name, NameScore = .85f };
+
+        Assert.Equal(MovePlanner.SuitGroup.Character, MovePlanner.ClassifySuit(Named("一萬")));
+        Assert.Equal(MovePlanner.SuitGroup.Dot, MovePlanner.ClassifySuit(Named("五筒")));
+        Assert.Equal(MovePlanner.SuitGroup.Bamboo, MovePlanner.ClassifySuit(Named("一条")));
+        Assert.Equal(MovePlanner.SuitGroup.Wind, MovePlanner.ClassifySuit(Named("東")));
+        Assert.Equal(MovePlanner.SuitGroup.Dragon, MovePlanner.ClassifySuit(Named("白")));
+        Assert.Equal(MovePlanner.SuitGroup.Flower, MovePlanner.ClassifySuit(Named("兰", FaceKind.Green)));
+        Assert.Equal(MovePlanner.SuitGroup.Season, MovePlanner.ClassifySuit(Named("春", FaceKind.Amber)));
     }
 
     private static Face MakeFace(int x, FaceKind kind, bool available, float[] pattern)
