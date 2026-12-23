@@ -42,6 +42,7 @@ internal sealed partial class HudReader
             }
         }
         if (requested == GameMode.Classic || h < w / 3) return null;
+        if (previous is null && GameScreen.StartButton(image) is not null) return null;
 
         int bottom = ContentBottom(image);
         var footer = Rectangle.FromLTRB(0, Math.Max(0, bottom - w / 19), w * 7 / 10, bottom);
@@ -418,6 +419,11 @@ internal sealed partial class HudReader
         var a = image[w * 8 / 10, y];
         var b = image[w * 9 / 10, y];
         if (a.Difference(b) > 10) return GameMode.Auto;
+        return ClassifyBannerColor(a);
+    }
+
+    internal static GameMode ClassifyBannerColor(Rgb a)
+    {
         int r = a.Red, g = a.Green, blue = a.Blue;
         if (r > 130 && r - g > 40 && g - blue > 33) return GameMode.GoldenTiles;
         if (blue > 115 && blue - g > 36 && r - g > 20) return GameMode.LightningTiles;

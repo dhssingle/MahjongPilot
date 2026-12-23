@@ -49,6 +49,15 @@ internal sealed class GameNavigator(
                     var (position, screen) = Observe();
                     if (screen.StartChallenge() is { } intro)
                     {
+                        GameMode modalMode = screen.StartChallengeMode();
+                        if (modalMode != GameMode.Auto && modalMode != mode)
+                        {
+                            Console.Error.WriteLine($"Canceling unexpected {modalMode} start dialog while playing {mode}.");
+                            Rectangle cancelBtn = screen.CancelStartChallenge() ?? screen.Area(0.52, 0.56, 0.74, 0.70);
+                            desktop.Click(position, GameScreen.Center(cancelBtn));
+                            WaitMs(700);
+                            return (2, moves, $"Unexpected {modalMode} start dialog appeared while playing {mode}.");
+                        }
                         Console.Error.WriteLine("Starting the challenge.");
                         desktop.Click(position, GameScreen.Center(intro));
                         WaitMs(700);
@@ -58,6 +67,15 @@ internal sealed class GameNavigator(
                         && !screen.HasLeavePrompt()
                         && GameScreen.StartButton(screen.Image) is { } introButton)
                     {
+                        GameMode modalMode = screen.StartChallengeMode();
+                        if (modalMode != GameMode.Auto && modalMode != mode)
+                        {
+                            Console.Error.WriteLine($"Canceling unexpected {modalMode} start dialog while playing {mode}.");
+                            Rectangle cancelBtn = screen.CancelStartChallenge() ?? screen.Area(0.52, 0.56, 0.74, 0.70);
+                            desktop.Click(position, GameScreen.Center(cancelBtn));
+                            WaitMs(700);
+                            return (2, moves, $"Unexpected {modalMode} start dialog appeared while playing {mode}.");
+                        }
                         Console.Error.WriteLine("Starting the challenge.");
                         desktop.Click(position, GameScreen.Center(introButton));
                         WaitMs(700);
@@ -296,6 +314,15 @@ internal sealed class GameNavigator(
             }
             if (screen.StartChallenge() is { } start)
             {
+                GameMode modalMode = screen.StartChallengeMode();
+                if (modalMode != GameMode.Auto && modalMode != mode)
+                {
+                    Console.Error.WriteLine($"Canceling unexpected {modalMode} dialog while reopening {mode}.");
+                    Rectangle cancelBtn = screen.CancelStartChallenge() ?? screen.Area(0.52, 0.56, 0.74, 0.70);
+                    desktop.Click(position, GameScreen.Center(cancelBtn));
+                    WaitMs(700);
+                    continue;
+                }
                 desktop.Click(position, GameScreen.Center(start));
                 reopened = true;
                 WaitMs(700);
@@ -369,6 +396,14 @@ internal sealed class GameNavigator(
             if (screen.BlockingPrompt is { } prompt) throw new InvalidOperationException($"The game displayed {prompt}.");
             if (screen.StartChallenge() is { } startBtn)
             {
+                GameMode modalMode = screen.StartChallengeMode();
+                if (modalMode != GameMode.Auto && modalMode != mode)
+                {
+                    Rectangle cancelBtn = screen.CancelStartChallenge() ?? screen.Area(0.52, 0.56, 0.74, 0.70);
+                    desktop.Click(position, GameScreen.Center(cancelBtn));
+                    WaitMs(650);
+                    throw new InvalidOperationException($"Unexpected {modalMode} start dialog appeared instead of {mode}.");
+                }
                 try
                 {
                     desktop.Click(position, GameScreen.Center(startBtn));
@@ -414,6 +449,14 @@ internal sealed class GameNavigator(
             var (position, screen) = Observe();
             if (screen.StartChallenge() is { } intro && starts < 3)
             {
+                GameMode modalMode = screen.StartChallengeMode();
+                if (modalMode != GameMode.Auto && modalMode != mode)
+                {
+                    Rectangle cancelBtn = screen.CancelStartChallenge() ?? screen.Area(0.52, 0.56, 0.74, 0.70);
+                    desktop.Click(position, GameScreen.Center(cancelBtn));
+                    WaitMs(650);
+                    throw new InvalidOperationException($"Unexpected {modalMode} start dialog appeared instead of {mode}.");
+                }
                 starts++;
                 Console.Error.WriteLine("Starting the challenge.");
                 desktop.Click(position, GameScreen.Center(intro));

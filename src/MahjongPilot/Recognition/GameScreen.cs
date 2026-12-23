@@ -154,6 +154,60 @@ internal sealed class GameScreen(PixelImage image, TextWord[][] lines, GameTextR
             || cardText.Contains("开始", StringComparison.Ordinal) ? leftButton : null;
     }
 
+    public Rectangle? CancelStartChallenge()
+    {
+        if (Locate("取消", Area(0.45, 0.45, 0.85, 0.78)) is { } cancel) return cancel;
+        if (StartButton(Image) is { } start)
+            return new Rectangle(Image.Width * 52 / 100, start.Top, Image.Width * 24 / 100, start.Height);
+        return null;
+    }
+
+    public GameMode StartChallengeMode()
+    {
+        if (StartChallenge() is null && StartButton(Image) is null) return GameMode.Auto;
+        Rectangle ribbon = Area(0.10, 0.22, 0.85, 0.36);
+        string joined = string.Concat(TextLines
+            .SelectMany(line => line)
+            .Where(word => ribbon.Contains(Center(word.Bounds)))
+            .Select(word => Clean(word.Text)));
+        GameMode fromText = InferStartModeText(joined);
+        if (fromText != GameMode.Auto) return fromText;
+
+        if (Reader is { } reader)
+        {
+            string scaled = Clean(reader.ReadScaledText(Image, ribbon, Token, scale: 2));
+            GameMode fromScaled = InferStartModeText(scaled);
+            if (fromScaled != GameMode.Auto) return fromScaled;
+        }
+
+        int y = Image.Height * 275 / 1000;
+        if ((uint)y < (uint)Image.Height)
+        {
+            GameMode left = HudReader.ClassifyBannerColor(Image[Image.Width * 15 / 100, y]);
+            GameMode right = HudReader.ClassifyBannerColor(Image[Image.Width * 85 / 100, y]);
+            if (left != GameMode.Auto && left == right) return left;
+            if (left != GameMode.Auto) return left;
+            if (right != GameMode.Auto) return right;
+        }
+        return GameMode.Auto;
+    }
+
+    private static GameMode InferStartModeText(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return GameMode.Auto;
+        if (text.Contains("经典", StringComparison.Ordinal) || text.Contains("經典", StringComparison.Ordinal))
+            return GameMode.DailyClassic;
+        if (text.Contains("闪电", StringComparison.Ordinal) || text.Contains("閃電", StringComparison.Ordinal))
+            return GameMode.LightningTiles;
+        if (text.Contains("分数", StringComparison.Ordinal) || text.Contains("分數", StringComparison.Ordinal))
+            return GameMode.ScoreAttack;
+        if (text.Contains("金色", StringComparison.Ordinal))
+            return GameMode.GoldenTiles;
+        if (text.Contains("匹配攻击", StringComparison.Ordinal) || text.Contains("配对攻击", StringComparison.Ordinal))
+            return GameMode.MatchAttack;
+        return HudReader.InferDaily(text);
+    }
+
     public Rectangle? ContinueGame() => Locate("继续游戏", Area(0.12, 0.28, 0.7, 0.78));
 
     public Rectangle? EndGame() => Locate("结束游戏", Area(0.40, 0.45, 0.90, 0.85));

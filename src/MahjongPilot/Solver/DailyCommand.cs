@@ -198,6 +198,34 @@ internal static class DailyCommand
                         $"opening {date:yyyy-MM-dd} {mode}");
                     if (afterCard.StartChallenge() is not null)
                     {
+                        GameMode modalMode = afterCard.StartChallengeMode();
+                        if (modalMode != GameMode.Auto && modalMode != mode)
+                        {
+                            nav.Click(
+                                screen => screen.CancelStartChallenge() ?? screen.Area(0.52, 0.56, 0.74, 0.70),
+                                screen => ChallengeCalendar.ReadCards(screen, date, today) is not null || screen.StartChallenge() is null,
+                                $"canceling wrong {modalMode} dialog before {mode}");
+                            afterCard = nav.Click(
+                                screen => CardFor(screen, date, mode) is { Availability: ChallengeAvailability.Pending } current
+                                    && current.Difficulty == difficulty ? current.Target : null,
+                                screen => nav.ShowsBoard(screen, mode) || screen.StartChallenge() is not null,
+                                $"reopening {date:yyyy-MM-dd} {mode}");
+                            if (afterCard.StartChallenge() is not null)
+                            {
+                                modalMode = afterCard.StartChallengeMode();
+                                if (modalMode != GameMode.Auto && modalMode != mode)
+                                {
+                                    nav.Click(
+                                        screen => screen.CancelStartChallenge() ?? screen.Area(0.52, 0.56, 0.74, 0.70),
+                                        screen => screen.StartChallenge() is null,
+                                        $"canceling repeated wrong {modalMode} dialog");
+                                    throw new InvalidOperationException($"Opening {date:yyyy-MM-dd} {mode} opened {modalMode} instead.");
+                                }
+                            }
+                        }
+                    }
+                    if (afterCard.StartChallenge() is not null)
+                    {
                         nav.Click(screen => screen.StartChallenge(),
                             screen => nav.ShowsBoard(screen, mode),
                             $"starting {date:yyyy-MM-dd} {mode}");
