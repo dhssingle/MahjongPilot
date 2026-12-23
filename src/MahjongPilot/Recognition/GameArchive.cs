@@ -19,6 +19,79 @@ internal static class GameArchive
         return ReadEntry(data, entryName.Replace('\\', '/'));
     }
 
+    public static List<(string Name, byte[] Data)> ReadAllMatching(Func<string, bool> predicate)
+    {
+        byte[]? data = LoadArchive();
+        if (data is null) return [];
+        return ReadEntriesMatching(data, predicate);
+    }
+
+    public static (string Name, byte[] Data)? ReadFirstFromArchiveFile(string archivePath, Func<string, bool> predicate)
+    {
+        if (string.IsNullOrWhiteSpace(archivePath) || !File.Exists(archivePath)) return null;
+        byte[] raw;
+        try
+        {
+            raw = File.ReadAllBytes(archivePath);
+        }
+        catch (IOException)
+        {
+            return null;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return null;
+        }
+        byte[] zip = UnwrapZipPayload(raw);
+        List<(string Name, byte[] Data)> hits = ReadEntriesMatching(zip, predicate, maxResults: 1);
+        return hits.Count > 0 ? hits[0] : null;
+    }
+
+    public static string? FindDownloadCache()
+    {
+        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (string.IsNullOrEmpty(localAppData)) return null;
+        string packages = Path.Combine(localAppData, "Packages");
+        string exact = Path.Combine(packages, "Microsoft.MicrosoftMahjong_8wekyb3d8bbwe", "LocalState", "Cache", "dlfiles");
+        if (Directory.Exists(exact)) return exact;
+        try
+        {
+            if (!Directory.Exists(packages)) return null;
+            foreach (string pkg in Directory.EnumerateDirectories(packages, "Microsoft.MicrosoftMahjong_*"))
+            {
+                string candidate = Path.Combine(pkg, "LocalState", "Cache", "dlfiles");
+                if (Directory.Exists(candidate)) return candidate;
+            }
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        return null;
+    }
+
+    internal static byte[] UnwrapZipPayload(byte[] raw)
+    {
+        if (raw.Length > 64 && raw[0] == (byte)'Y' && raw[1] == (byte)'F' && raw[2] == (byte)'F' && raw[3] == (byte)'I')
+        {
+            int limit = Math.Min(512, raw.Length - 12);
+            for (int i = 4; i <= limit; i++)
+            {
+                if (raw[i] == (byte)'A' && raw[i + 1] == (byte)'T' && raw[i + 2] == (byte)'A' && raw[i + 3] == (byte)'D')
+                {
+                    int payloadLen = BitConverter.ToInt32(raw, i + 8);
+                    int start = i + 12;
+                    if (payloadLen > 0 && start < raw.Length)
+                    {
+                        int take = Math.Min(payloadLen, raw.Length - start);
+                        var slice = new byte[take];
+                        Buffer.BlockCopy(raw, start, slice, 0, take);
+                        return slice;
+                    }
+                }
+            }
+        }
+        return raw;
+    }
+
     private static byte[]? LoadArchive()
     {
         lock (Gate)
@@ -78,20 +151,32 @@ internal static class GameArchive
         }
     }
 
-    private static byte[]? ReadEntry(byte[] data, string entryName)
+    internal static byte[]? ReadEntry(byte[] data, string entryName)
     {
+        string normalized = entryName.Replace('\\', '/');
+        List<(string Name, byte[] Data)> matches = ReadEntriesMatching(
+            data,
+            name => name.Equals(normalized, StringComparison.OrdinalIgnoreCase),
+            maxResults: 1);
+        return matches.Count > 0 ? matches[0].Data : null;
+    }
+
+    internal static List<(string Name, byte[] Data)> ReadEntriesMatching(
+        byte[] data, Func<string, bool> predicate, int maxResults = int.MaxValue)
+    {
+        var results = new List<(string Name, byte[] Data)>();
         int eocd = FindSignature(data, 0x06054b50);
-        if (eocd < 0 || eocd + 22 > data.Length) return null;
+        if (eocd < 0 || eocd + 22 > data.Length) return results;
         int entries = BitConverter.ToUInt16(data, eocd + 10);
         int cdSize = BitConverter.ToInt32(data, eocd + 12);
         int cdOffset = BitConverter.ToInt32(data, eocd + 16);
-        if (cdOffset < 0 || cdSize < 0 || cdOffset + cdSize > data.Length) return null;
+        if (cdOffset < 0 || cdSize < 0 || cdOffset + cdSize > data.Length) return results;
 
         int offset = cdOffset;
         int end = cdOffset + cdSize;
-        for (int i = 0; i < entries && offset + 46 <= end; i++)
+        for (int i = 0; i < entries && offset + 46 <= end && results.Count < maxResults; i++)
         {
-            if (BitConverter.ToUInt32(data, offset) != 0x02014b50) return null;
+            if (BitConverter.ToUInt32(data, offset) != 0x02014b50) break;
             ushort method = BitConverter.ToUInt16(data, offset + 10);
             int compressed = BitConverter.ToInt32(data, offset + 20);
             int uncompressed = BitConverter.ToInt32(data, offset + 24);
@@ -99,13 +184,15 @@ internal static class GameArchive
             int extraLen = BitConverter.ToUInt16(data, offset + 30);
             int commentLen = BitConverter.ToUInt16(data, offset + 32);
             int local = BitConverter.ToInt32(data, offset + 42);
-            if (offset + 46 + nameLen > data.Length) return null;
+            if (offset + 46 + nameLen > data.Length) break;
             string name = Encoding.UTF8.GetString(data, offset + 46, nameLen);
             offset += 46 + nameLen + extraLen + commentLen;
-            if (!name.Equals(entryName, StringComparison.OrdinalIgnoreCase)) continue;
-            return Inflate(data, local, method, compressed, uncompressed);
+            if (!predicate(name)) continue;
+            byte[]? inflated = Inflate(data, local, method, compressed, uncompressed);
+            if (inflated is not null)
+                results.Add((name, inflated));
         }
-        return null;
+        return results;
     }
 
     private static byte[]? Inflate(byte[] data, int local, ushort method, int compressed, int uncompressed)

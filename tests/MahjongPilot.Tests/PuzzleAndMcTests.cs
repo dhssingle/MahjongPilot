@@ -1,0 +1,333 @@
+using System.Drawing;
+using System.IO.Compression;
+using System.Text;
+using MahjongPilot.Recognition;
+using MahjongPilot.Solver;
+using Xunit;
+
+namespace MahjongPilot.Tests;
+
+public sealed class PuzzleAndMcTests
+{
+    [Fact]
+    public void UnwrapZipPayloadExtractsEmbeddedZipAfterAtad()
+    {
+        using var zipMs = new MemoryStream();
+        using (var zip = new ZipArchive(zipMs, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            var entry = zip.CreateEntry("puzzles/demo/demo.puzzle", CompressionLevel.Fastest);
+            using var es = entry.Open();
+            es.Write("hello-puzzle"u8);
+        }
+        byte[] zipBytes = zipMs.ToArray();
+
+        using var wrapped = new MemoryStream();
+        wrapped.Write("YFFI"u8);
+        wrapped.Write(new byte[20]); // header padding
+        wrapped.Write("IFLD"u8);
+        wrapped.Write(BitConverter.GetBytes(0));
+        wrapped.Write(BitConverter.GetBytes(zipBytes.Length + 12));
+        wrapped.Write("ATAD"u8);
+        wrapped.Write(BitConverter.GetBytes(0x00010001));
+        wrapped.Write(BitConverter.GetBytes(zipBytes.Length));
+        wrapped.Write(zipBytes);
+
+        byte[] unwrapped = GameArchive.UnwrapZipPayload(wrapped.ToArray());
+        byte[]? extracted = GameArchive.ReadEntry(unwrapped, "puzzles/demo/demo.puzzle");
+        Assert.NotNull(extracted);
+        Assert.Equal("hello-puzzle", Encoding.UTF8.GetString(extracted!));
+    }
+
+    [Fact]
+    public void ParsesSyntheticPuzzleAndComputesExact3DTopology()
+    {
+        // Build a 4-slot mini pyramid:
+        // slot 0: (2, 0, 0)  left
+        // slot 1: (4, 0, 0)  middle (blocked left=0, right=2, covered by 3)
+        // slot 2: (6, 0, 0)  right
+        // slot 3: (4, 0, 1)  top (covers slot 1)
+        byte[] data = BuildSyntheticPuzzle("easy", 10100, "puzzles/mini/preview", "Mini", 10, 4, 2,
+        [
+            (2, 0, 0, 0),
+            (4, 0, 0, 0),
+            (6, 0, 0, 0),
+            (4, 0, 1, 0)
+        ]);
+
+        PuzzleLayout? layout = PuzzleLayout.Parse("puzzles/mini/mini.puzzle", data);
+        Assert.NotNull(layout);
+        Assert.Equal("mini", layout!.Key);
+        Assert.Equal("Mini", layout.Title);
+        Assert.Equal("easy", layout.Difficulty);
+        Assert.Equal(4, layout.Slots.Length);
+
+        Assert.Single(layout.CoveredBy[1], 3);
+        Assert.Single(layout.CoversWhom[3], 1);
+        Assert.Single(layout.LeftNeighbors[1], 0);
+        Assert.Single(layout.RightNeighbors[1], 2);
+        Assert.Equal(1, layout.TransitiveBuriedCount[3]);
+        Assert.True(layout.InitiallyFree[0]);
+        Assert.False(layout.InitiallyFree[1]);
+        Assert.True(layout.InitiallyFree[2]);
+        Assert.True(layout.InitiallyFree[3]);
+    }
+
+    [Fact]
+    public void ParsesSyntheticMonthlyChallengeAndMapsSuitsAndLightningDeadlines()
+    {
+        byte[] mc = BuildSyntheticMc(2026, 4);
+        MonthlyChallengeMonth? parsed = MonthlyChallengeArchive.Parse(mc);
+        Assert.NotNull(parsed);
+        Assert.Equal(2026, parsed!.Year);
+        Assert.Equal(4, parsed.Month);
+        Assert.Equal(2, parsed.Deals.Length);
+
+        DailyChallengeDeal classic = parsed.Deals[0];
+        Assert.Equal(new DateOnly(2026, 4, 1), classic.Date);
+        Assert.Equal(GameMode.DailyClassic, classic.Mode);
+        Assert.Equal("mini", classic.PuzzleKey);
+        Assert.Equal(4, classic.Tiles.Length);
+        Assert.Equal("一条", classic.Tiles[0].Name); // Suit 0, Rank 0 = Bamboo 1
+        Assert.Equal("二筒", classic.Tiles[1].Name); // Suit 1, Rank 1 = Dot 2
+        Assert.Equal("三萬", classic.Tiles[2].Name); // Suit 2, Rank 2 = Char 3
+        Assert.Equal("北", classic.Tiles[3].Name);   // Suit 3, Rank 0 = North
+
+        DailyChallengeDeal lt = parsed.Deals[1];
+        Assert.Equal(GameMode.LightningTiles, lt.Mode);
+        Assert.Equal(1, lt.SpecialPairCount);
+        Assert.Equal(FaceKind.Lightning, lt.Tiles[0].Kind);
+        Assert.Equal(0, lt.Tiles[0].LightningGroup);
+        Assert.Equal(5, lt.Tiles[0].LightningMovesLeft);
+        Assert.Equal(FaceKind.Lightning, lt.Tiles[1].Kind);
+        Assert.Equal(0, lt.Tiles[1].LightningGroup);
+        Assert.Equal(5, lt.Tiles[1].LightningMovesLeft);
+    }
+
+    [Fact]
+    public void LayoutMatcherFitsMultiLayerProjectionWithJitterAndIdentifiesLayout()
+    {
+        var slotsA = new TileSlot[]
+        {
+            new(0, 2, 0, 0), new(1, 4, 0, 0), new(2, 6, 0, 0), new(3, 8, 0, 0),
+            new(4, 2, 2, 0), new(5, 4, 2, 0), new(6, 6, 2, 0), new(7, 8, 2, 0),
+            new(8, 4, 0, 1), new(9, 6, 0, 1), new(10, 4, 2, 1), new(11, 6, 2, 1)
+        };
+        var layoutA = PuzzleLayout.FromSlots("layout_a", "Layout A", "easy", 16, 8, 2, slotsA);
+
+        var slotsB = new TileSlot[]
+        {
+            new(0, 0, 0, 0), new(1, 2, 4, 0), new(2, 6, 6, 0), new(3, 10, 8, 0),
+            new(4, 14, 2, 0), new(5, 18, 6, 0), new(6, 4, 10, 0), new(7, 12, 12, 0),
+            new(8, 2, 4, 1), new(9, 6, 6, 1), new(10, 10, 8, 1), new(11, 14, 2, 1)
+        };
+        var layoutB = PuzzleLayout.FromSlots("layout_b", "Layout B", "easy", 22, 14, 2, slotsB);
+
+        var trueProj = new BoardProjection(200.0, 180.0, 34.5, 45.8, -6.2, -10.0, 64, 86);
+        int[] visibleIds = [0, 3, 4, 7, 8, 9, 10, 11];
+        int[] jitterX = [1, -1, 0, 1, -1, 0, 1, -1];
+        int[] jitterY = [0, 1, -1, 0, 1, -1, 0, 1];
+        var faces = new Face[visibleIds.Length];
+        for (int i = 0; i < visibleIds.Length; i++)
+        {
+            TileSlot s = slotsA[visibleIds[i]];
+            Rectangle rect = trueProj.ProjectBounds(s.X, s.Y, s.Z);
+            rect.Offset(jitterX[i], jitterY[i]);
+            faces[i] = new Face(rect, FaceKind.Regular, true, [], 190);
+        }
+
+        LayoutAlignment? fit = LayoutMatcher.FitKnownLayout(layoutA, faces, 64, 86);
+        Assert.NotNull(fit);
+        Assert.Equal(visibleIds.Length, fit!.FaceIndexBySlot.Count);
+        Assert.True(fit.RmsError < 2.0, $"Expected RMS < 2.0, got {fit.RmsError}");
+        for (int i = 0; i < visibleIds.Length; i++)
+            Assert.Equal(visibleIds[i], fit.SlotByFaceIndex[i]);
+
+        LayoutAlignment? identified = LayoutMatcher.IdentifyLayout(faces, 64, 86, expectedRemaining: 12,
+            catalogOverride: [layoutB, layoutA]);
+        Assert.NotNull(identified);
+        Assert.Equal("layout_a", identified!.Layout.Key);
+    }
+
+    [Fact]
+    public void OfflineDealSolverEnforcesLightningDeadlinesOnExact3DModel()
+    {
+        // 4 tiles: slots 0 & 1 are lightning pair (deadline = 2 moves), slots 2 & 3 are regular pair on top of 0 & 1.
+        var deal = new DailyChallengeDeal(
+            new DateOnly(2026, 4, 1), 0, "lt_test", GameMode.LightningTiles, "easy",
+            1, 0, 0, 0, 10, 4, 2,
+            [
+                new DealTile(0, 2, 0, 0, 7, 0, FaceKind.Lightning, null, LightningGroup: 0, LightningMovesLeft: 2),
+                new DealTile(1, 6, 0, 0, 7, 0, FaceKind.Lightning, null, LightningGroup: 0, LightningMovesLeft: 2),
+                new DealTile(2, 2, 0, 1, 0, 0, FaceKind.Regular, "一条"),
+                new DealTile(3, 6, 0, 1, 0, 0, FaceKind.Regular, "一条")
+            ]);
+
+        var model = new KnownBoardModel();
+        model.SeedFromDailyDeal(deal, projection: null, Rectangle.Empty);
+        Assert.True(model.HasExactTopology);
+        Assert.True(model.IsFullDealSeeded);
+
+        // Solvable in 2 moves: clear (2,3) at depth 0, then (0,1) at depth 1 (< deadline 2).
+        OfflinePlan? plan = OfflineDealSolver.Solve(model, Mask192.Empty, GameMode.LightningTiles);
+        Assert.NotNull(plan);
+        Assert.True(plan!.UnlockedAllDeadEnds);
+        Assert.Equal(2, plan.Steps.Length);
+
+        // If deadline is 1, it explodes after clearing (2,3) at depth 1 (1 <= depth), so cannot unlock!
+        var expiredDeal = deal with
+        {
+            Tiles =
+            [
+                deal.Tiles[0] with { LightningMovesLeft = 1 },
+                deal.Tiles[1] with { LightningMovesLeft = 1 },
+                deal.Tiles[2],
+                deal.Tiles[3]
+            ]
+        };
+        var expiredModel = new KnownBoardModel();
+        expiredModel.SeedFromDailyDeal(expiredDeal, projection: null, Rectangle.Empty);
+        OfflinePlan? expiredPlan = OfflineDealSolver.Solve(expiredModel, Mask192.Empty, GameMode.LightningTiles);
+        Assert.True(expiredPlan is null || !expiredPlan.UnlockedAllDeadEnds);
+    }
+
+    [Fact]
+    public void ParsesMcAssistAndEvalMcOptions()
+    {
+        Settings s = Settings.Parse(["--theme", "tranquility", "--mc-assist"]);
+        Assert.True(s.McAssist);
+
+        DailyCommand.Options daily = DailyCommand.Parse(["--all-unfinished", "--mc-assist"], new DateOnly(2026, 4, 10));
+        Assert.True(daily.Settings.McAssist);
+
+        McEvalCommand.Options m1 = McEvalCommand.Parse(["--month", "2026-01", "--mode", "daily-classic", "--pure-vision-sim"]);
+        Assert.Equal((2026, 1), m1.Month);
+        Assert.Equal(GameMode.DailyClassic, m1.Mode);
+        Assert.True(m1.PureVisionSim);
+
+        McEvalCommand.Options m2 = McEvalCommand.Parse(["--image", "board.png", "--date", "2026-01-08", "--mode", "golden-tiles"]);
+        Assert.Equal("board.png", m2.ImagePath);
+        Assert.Equal(new DateOnly(2026, 1, 8), m2.Date);
+        Assert.Equal(GameMode.GoldenTiles, m2.Mode);
+    }
+
+    [Fact]
+    public void LocalInstallIntegrationParsesPuzzlesMonthlyChallengeAndLightningAtlases()
+    {
+        PuzzleLayout[] layouts = PuzzleCatalog.GetAll();
+        if (layouts.Length == 0) return; // Microsoft Mahjong not installed on this machine.
+
+        Assert.True(layouts.Length >= 20);
+        Assert.True(PuzzleCatalog.TryGetByKey("turtle", out PuzzleLayout? turtle));
+        Assert.NotNull(turtle);
+        Assert.Equal(144, turtle!.Slots.Length);
+
+        var ltProfiles = LightningReader.LoadOfficialProfiles();
+        Assert.True(ltProfiles.Length >= 4);
+
+        if (MonthlyChallengeArchive.TryGetMonth(2026, 1, out MonthlyChallengeMonth? jan2026) && jan2026 is not null)
+        {
+            Assert.Equal(155, jan2026.Deals.Length);
+            Assert.All(jan2026.Deals, d => Assert.True(d.Tiles.Length > 0));
+        }
+    }
+
+    private static byte[] BuildSyntheticPuzzle(
+        string difficulty, int orderId, string preview, string title,
+        byte w, byte h, byte z, (byte X, byte Y, byte Z, byte F)[] slots)
+    {
+        using var body = new MemoryStream();
+        WriteLenStr(body, difficulty);
+        body.Write(BitConverter.GetBytes(orderId));
+        WriteLenStr(body, preview);
+        WriteLenStr(body, title);
+        body.WriteByte(w);
+        body.WriteByte(h);
+        body.WriteByte(z);
+        body.Write(BitConverter.GetBytes(slots.Length));
+        foreach (var (sx, sy, sz, sf) in slots)
+        {
+            body.WriteByte(sx);
+            body.WriteByte(sy);
+            body.WriteByte(sz);
+            body.WriteByte(sf);
+        }
+        body.Write(new byte[36]); // suit counts footer
+        byte[] atadPayload = body.ToArray();
+
+        using var ms = new MemoryStream();
+        ms.Write("YFFI"u8);
+        ms.Write(new byte[20]);
+        ms.Write("ZZUP"u8);
+        ms.Write(BitConverter.GetBytes(0));
+        ms.Write(BitConverter.GetBytes(atadPayload.Length + 12));
+        ms.Write("ATAD"u8);
+        ms.Write(BitConverter.GetBytes(0x00010001));
+        ms.Write(BitConverter.GetBytes(atadPayload.Length));
+        ms.Write(atadPayload);
+        return ms.ToArray();
+    }
+
+    private static byte[] BuildSyntheticMc(ushort year, ushort month)
+    {
+        using var atad = new MemoryStream();
+        atad.Write(BitConverter.GetBytes(year));
+        atad.Write(BitConverter.GetBytes(month));
+        atad.Write(BitConverter.GetBytes(1)); // 1 day
+        atad.Write(BitConverter.GetBytes((ushort)0)); // startIdx
+        atad.Write(BitConverter.GetBytes((ushort)2)); // count = 2 challenges
+        atad.Write(BitConverter.GetBytes(2)); // chalCount = 2
+        WriteLenStr(atad, "mini");
+        WriteLenStr(atad, "lt_mini");
+        atad.Write(BitConverter.GetBytes(1));
+        atad.Write(BitConverter.GetBytes(1));
+        byte[] atadBytes = atad.ToArray();
+
+        using var fedg = new MemoryStream();
+        WriteLenStr(fedg, "ClearBoard");
+        WriteLenStr(fedg, "easy");
+        fedg.Write(new byte[16]);
+        WriteLenStr(fedg, "LightningTiles");
+        WriteLenStr(fedg, "easy");
+        fedg.Write(BitConverter.GetBytes(1)); // 1 special pair
+        fedg.Write(new byte[12]);
+        byte[] fedgBytes = fedg.ToArray();
+
+        using var hcsb = new MemoryStream();
+        // Board 0: 4 regular tiles
+        hcsb.Write([10, 4, 1]);
+        hcsb.Write(BitConverter.GetBytes(4));
+        hcsb.Write([2, 0, 0, 0, 0]); // Suit 0 Rank 0 = 一条
+        hcsb.Write([4, 0, 0, 1, 1]); // Suit 1 Rank 1 = 二筒
+        hcsb.Write([6, 0, 0, 2, 2]); // Suit 2 Rank 2 = 三萬
+        hcsb.Write([8, 0, 0, 3, 0]); // Suit 3 Rank 0 = 北
+        hcsb.Write(BitConverter.GetBytes(0)); // 0 special
+
+        // Board 1: 2 lightning tiles with deadline = 5
+        hcsb.Write([10, 4, 1]);
+        hcsb.Write(BitConverter.GetBytes(2));
+        hcsb.Write([2, 0, 0, 7, 0]);
+        hcsb.Write([6, 0, 0, 7, 0]);
+        hcsb.Write(BitConverter.GetBytes(2)); // 2 special tiles
+        hcsb.Write([2, 0, 0]); hcsb.Write(BitConverter.GetBytes(5));
+        hcsb.Write([6, 0, 0]); hcsb.Write(BitConverter.GetBytes(5));
+        byte[] hcsbBytes = hcsb.ToArray();
+
+        using var ms = new MemoryStream();
+        ms.Write("YFFI"u8);
+        ms.Write(new byte[20]);
+        ms.Write("LHCM"u8);
+        ms.Write(BitConverter.GetBytes(0));
+        ms.Write(BitConverter.GetBytes(atadBytes.Length + fedgBytes.Length + hcsbBytes.Length + 36));
+        ms.Write("ATAD"u8); ms.Write(BitConverter.GetBytes(0x00010003)); ms.Write(BitConverter.GetBytes(atadBytes.Length)); ms.Write(atadBytes);
+        ms.Write("FEDG"u8); ms.Write(BitConverter.GetBytes(0x00010000)); ms.Write(BitConverter.GetBytes(fedgBytes.Length)); ms.Write(fedgBytes);
+        ms.Write("HCSB"u8); ms.Write(BitConverter.GetBytes(0x00010000)); ms.Write(BitConverter.GetBytes(hcsbBytes.Length)); ms.Write(hcsbBytes);
+        return ms.ToArray();
+    }
+
+    private static void WriteLenStr(Stream s, string value)
+    {
+        byte[] bytes = Encoding.UTF8.GetBytes(value);
+        s.Write(BitConverter.GetBytes((ushort)bytes.Length));
+        s.Write(bytes);
+    }
+}

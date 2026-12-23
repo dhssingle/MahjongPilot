@@ -50,7 +50,112 @@ internal static class LightningReader
             if (close.Length == 1 && counters.All(c => ReferenceEquals(c, close[0]) || HueDistance(c.Hue, glowHue) > 42))
                 return close[0];
         }
+        if (IsDarkLightningFace(image, face) && MatchOfficialLightningColor(image, face) is { } atlasProfile)
+        {
+            var byCount = count.HasValue
+                ? counters.FirstOrDefault(c => c.MovesLeft == count.Value
+                    && (atlasProfile.RepresentativeHue < 0 || HueDistance(c.Hue, atlasProfile.RepresentativeHue) <= 45))
+                : null;
+            if (byCount is not null) return byCount;
+            if (atlasProfile.RepresentativeHue >= 0)
+            {
+                var close = counters.Where(c => HueDistance(c.Hue, atlasProfile.RepresentativeHue) <= 26).ToArray();
+                if (close.Length == 1 && counters.All(c => ReferenceEquals(c, close[0]) || HueDistance(c.Hue, atlasProfile.RepresentativeHue) > 42))
+                    return close[0];
+            }
+        }
         return null;
+    }
+
+    internal sealed record OfficialLightningProfile(string ColorName, int RepresentativeHue, float MeanR, float MeanG, float MeanB);
+
+    private static readonly object LightningAtlasGate = new();
+    private static OfficialLightningProfile[]? officialProfiles;
+    private static bool officialProfilesLoaded;
+
+    internal static OfficialLightningProfile[] LoadOfficialProfiles()
+    {
+        if (officialProfilesLoaded) return officialProfiles ?? [];
+        lock (LightningAtlasGate)
+        {
+            if (officialProfilesLoaded) return officialProfiles ?? [];
+            officialProfilesLoaded = true;
+            string[] colorNames = ["black", "blue", "green", "red", "violet", "yellow"];
+            var list = new List<OfficialLightningProfile>(6);
+            foreach (string color in colorNames)
+            {
+                byte[]? dds = GameArchive.Read($"sprites/tiles/gamemode/lightning/{color}/atlas0.dds");
+                byte[]? idx = GameArchive.Read($"sprites/tiles/gamemode/lightning/{color}/atlas.xatlasindex");
+                if (dds is null || idx is null) continue;
+                if (!TileReader.DecodeDxt5(dds, out int aw, out int ah, out byte[] rgba)) continue;
+                var items = TileReader.ParseAtlas(System.Text.Encoding.UTF8.GetString(idx));
+                if (!items.TryGetValue("tile_01", out var item))
+                {
+                    item = items.Values.FirstOrDefault(v => v.Width >= 24 && v.Height >= 30);
+                    if (item.Width == 0) continue;
+                }
+                double sumR = 0, sumG = 0, sumB = 0;
+                int count = 0;
+                double sinH = 0, cosH = 0;
+                int hueCount = 0;
+                int x0 = item.X + item.Width / 5, x1 = item.X + item.Width * 4 / 5;
+                int y0 = item.Y + item.Height * 2 / 5, y1 = item.Y + item.Height * 9 / 10;
+                for (int y = y0; y < y1 && y < ah; y += 2)
+                for (int x = x0; x < x1 && x < aw; x += 2)
+                {
+                    int o = (y * aw + x) * 4;
+                    if (rgba[o + 3] < 200) continue;
+                    byte r = rgba[o], g = rgba[o + 1], b = rgba[o + 2];
+                    sumR += r; sumG += g; sumB += b; count++;
+                    int spread = Math.Max(r, Math.Max(g, b)) - Math.Min(r, Math.Min(g, b));
+                    if (spread >= 24)
+                    {
+                        double rad = Color.FromArgb(r, g, b).GetHue() * Math.PI / 180.0;
+                        sinH += Math.Sin(rad);
+                        cosH += Math.Cos(rad);
+                        hueCount++;
+                    }
+                }
+                if (count == 0) continue;
+                int repHue = hueCount >= 6
+                    ? ((int)Math.Round(Math.Atan2(sinH, cosH) * 180.0 / Math.PI) + 360) % 360
+                    : -1;
+                list.Add(new OfficialLightningProfile(color, repHue,
+                    (float)(sumR / count), (float)(sumG / count), (float)(sumB / count)));
+            }
+            officialProfiles = list.ToArray();
+            return officialProfiles;
+        }
+    }
+
+    private static OfficialLightningProfile? MatchOfficialLightningColor(PixelImage image, Rectangle face)
+    {
+        OfficialLightningProfile[] profiles = LoadOfficialProfiles();
+        if (profiles.Length == 0 || face.Width < 16 || face.Height < 20) return null;
+        double sumR = 0, sumG = 0, sumB = 0;
+        int n = 0;
+        int x0 = Math.Max(0, face.X + face.Width / 5);
+        int x1 = Math.Min(image.Width, face.X + face.Width * 4 / 5);
+        int y0 = Math.Max(0, face.Y + face.Height * 2 / 5);
+        int y1 = Math.Min(image.Height, face.Y + face.Height * 9 / 10);
+        for (int y = y0; y < y1; y += 2)
+        for (int x = x0; x < x1; x += 2)
+        {
+            Rgb p = image.GetUnchecked(x, y);
+            sumR += p.Red; sumG += p.Green; sumB += p.Blue; n++;
+        }
+        if (n < 8) return null;
+        float mr = (float)(sumR / n), mg = (float)(sumG / n), mb = (float)(sumB / n);
+        OfficialLightningProfile? best = null;
+        double bestDist = double.PositiveInfinity, secondDist = double.PositiveInfinity;
+        foreach (OfficialLightningProfile p in profiles)
+        {
+            double dr = mr - p.MeanR, dg = mg - p.MeanG, db = mb - p.MeanB;
+            double d = Math.Sqrt(dr * dr + dg * dg + db * db);
+            if (d < bestDist) { secondDist = bestDist; bestDist = d; best = p; }
+            else if (d < secondDist) { secondDist = d; }
+        }
+        return best is not null && bestDist <= 68.0 && secondDist - bestDist >= 10.0 ? best : null;
     }
 
     internal static bool LooksLikeLightningFace(PixelImage image, Rectangle face)

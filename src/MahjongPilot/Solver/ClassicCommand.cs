@@ -99,11 +99,12 @@ internal sealed class ClassicCommand(WindowsDesktop desktop, GameNavigator navig
 
                 int misses = 0, dealMoves = 0;
                 var budget = new GamePlayer.ClassicBudget(settings.Backtracks);
+                PuzzleCatalog.TryGetByTitle(name, out PuzzleLayout? layout3D);
                 for (int pass = 0; pass < 8 && misses < 2; pass++)
                 {
                     var (position, _) = navigator.Observe();
                     var player = new GamePlayer(desktop, position, settings with { MaxMoves = settings.MaxMoves - dealMoves },
-                        token, control, memory, carriedClassicBudget: budget);
+                        token, control, memory, carriedClassicBudget: budget, knownLayout: layout3D);
                     int exitCode;
                     try { exitCode = player.Run(); }
                     catch (Exception error) when (error is GameWindowFocusException or GameInputBusyException or HudNotFoundException)

@@ -101,12 +101,15 @@ internal static class OfflineDealSolver
         var sideWhom = new Mask192[n];
         var matchMask = new Mask192[n];
         var zobrist = new ulong[n];
+        var lightningDeadline = new int[n];
         Mask192 allMask = Mask192.Empty;
 
         for (int i = 0; i < n; i++)
         {
             allMask = allMask.With(i);
             zobrist[i] = GamePlayer.Mix64((ulong)(i + 1) * 0x9E3779B97F4A7C15UL);
+            if (mode == GameMode.LightningTiles && model.Tiles[i].LightningMovesLeft is { } dl && dl > 0)
+                lightningDeadline[i] = dl;
         }
 
         // Build cover, left, right bitmasks and break any accidental cover cycle.
@@ -396,7 +399,7 @@ internal static class OfflineDealSolver
             if (depth >= maxDepth) return;
 
             // Exact unsolvability pruning.
-            if (HasFatalDeadlock(removed)) return;
+            if (HasFatalDeadlock(removed, depth)) return;
 
             // Generate all legal free moves at this state.
             var moves = GenerateAllLegalMoves(removed, depth, curSuit);
@@ -442,9 +445,24 @@ internal static class OfflineDealSolver
             return totalCleared > bestTotal;
         }
 
-        bool HasFatalDeadlock(Mask192 removed)
+        bool HasFatalDeadlock(Mask192 removed, int depth)
         {
             Mask192 alive = allMask.AndNot(removed);
+            if (mode == GameMode.LightningTiles && !mustClearMask.IsEmpty)
+            {
+                bool exploded = false;
+                Mask192 aliveLt = mustClearMask.And(alive);
+                ForEachBitBreakable(aliveLt, t =>
+                {
+                    if (lightningDeadline[t] > 0 && lightningDeadline[t] <= depth)
+                    {
+                        exploded = true;
+                        return false;
+                    }
+                    return true;
+                });
+                if (exploded) return true;
+            }
             if (canFullClear && mode is GameMode.DailyClassic or GameMode.Classic)
             {
                 bool dead = false;
@@ -578,7 +596,7 @@ internal static class OfflineDealSolver
                     if ((uint)a >= (uint)n || (uint)b >= (uint)n || a == b) continue;
                     if (removed.IsSet(a) || removed.IsSet(b)) continue;
                     if (blockedRootPairs is not null && blockedRootPairs.Contains((a, b))) continue;
-                    int score = ScoreMove(a, b, removed, alive, aliveMust, curSuit, freeSuitPairs);
+                    int score = ScoreMove(a, b, removed, alive, aliveMust, curSuit, freeSuitPairs, depth);
                     moves.Add((a, b, score));
                 }
                 moves.Sort(static (x, y) => y.Score.CompareTo(x.Score));
@@ -611,7 +629,7 @@ internal static class OfflineDealSolver
                     if (j <= i) return;
                     if (depth == 0 && blockedRootPairs is not null && blockedRootPairs.Contains((i, j)))
                         return;
-                    int score = ScoreMove(i, j, removed, alive, aliveMust, curSuit, freeSuitPairs);
+                    int score = ScoreMove(i, j, removed, alive, aliveMust, curSuit, freeSuitPairs, depth);
                     moves.Add((i, j, score));
                 });
             });
@@ -621,11 +639,20 @@ internal static class OfflineDealSolver
         }
 
         int ScoreMove(int a, int b, Mask192 removed, Mask192 alive, Mask192 aliveMust,
-            MovePlanner.SuitGroup curSuit, int[] freeSuitPairs)
+            MovePlanner.SuitGroup curSuit, int[] freeSuitPairs, int depth)
         {
             int score = 0;
             bool aMust = mustClearMask.IsSet(a), bMust = mustClearMask.IsSet(b);
-            if (aMust || bMust) score += 2000;
+            if (aMust || bMust)
+            {
+                score += 2000;
+                if (mode == GameMode.LightningTiles)
+                {
+                    int dl = lightningDeadline[a] > 0 ? lightningDeadline[a] : lightningDeadline[b];
+                    if (dl > 0)
+                        score += Math.Clamp(4000 / Math.Max(1, dl - depth), 100, 4000);
+                }
+            }
             score += BlockerHopBonus(blockerHop[a]) + BlockerHopBonus(blockerHop[b]);
 
             MovePlanner.SuitGroup moveSuit = MovePlanner.SuitGroup.Unknown;
@@ -686,8 +713,12 @@ internal static class OfflineDealSolver
         if (a.Kind == FaceKind.Gold) return mode == GameMode.GoldenTiles;
         if (a.Kind is FaceKind.Amber or FaceKind.Green) return true;
         if (a.Kind == FaceKind.Lightning)
+        {
+            if (a.LightningGroup.HasValue && b.LightningGroup.HasValue)
+                return a.LightningGroup == b.LightningGroup;
             return a.LightningHue.HasValue && b.LightningHue.HasValue
                 && LightningReader.HueDistance(a.LightningHue.Value, b.LightningHue.Value) <= 20;
+        }
         if (!string.IsNullOrEmpty(a.Name) && !string.IsNullOrEmpty(b.Name)
             && a.NameScore >= .55f && b.NameScore >= .55f)
             return a.Name.Equals(b.Name, StringComparison.Ordinal);

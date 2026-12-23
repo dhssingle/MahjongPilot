@@ -19,7 +19,9 @@ if (args.Length == 0 || args is ["--help"] or ["-h"])
                [--theme THEME] [--style STYLE] [--backtracks N] [--restarts N]
           daily (--all-unfinished | --date YYYY-MM-DD) [--dry-run]
                [--activate | --no-activate] [--timeout-seconds N] [--output DIR]
-               [--theme THEME] [--style STYLE] [--max-moves N] [--backtracks N] [--restarts N] [--hints]
+               [--theme THEME] [--style STYLE] [--max-moves N] [--backtracks N] [--restarts N] [--hints] [--mc-assist]
+          eval-mc (--image <board.png> --date YYYY-MM-DD --mode MODE | --dir <folder> | --month YYYY-MM [--mode MODE] [--pure-vision-sim])
+               [--theme THEME] [--style STYLE]
 
         THEME: auto, tranquility, underwater, autumn-glade, cosmos
         STYLE: standard (default), auto, large
@@ -62,6 +64,8 @@ try
     }
     if (args is ["daily", .. var dailyArgs])
         return DailyCommand.Run(dailyArgs, Console.Out, Console.Error, token);
+    if (args is ["eval-mc", .. var evalArgs])
+        return McEvalCommand.Run(evalArgs, Console.Out, Console.Error, token);
     if (args is ["classic", .. var classicArgs])
         return ClassicCommand.Run(classicArgs, token);
     if (args is ["play", .. var options])

@@ -4,7 +4,7 @@ namespace MahjongPilot;
 
 internal sealed record Settings(Theme Theme, TileStyle Style, GameMode Mode, bool DryRun, bool Hints,
     int MaxMoves, int Backtracks, bool Activate = false, int TimeoutSeconds = 20, int Restarts = 10,
-    bool Shuffle = false, bool SecondChance = false)
+    bool Shuffle = false, bool SecondChance = false, bool McAssist = false)
 {
     public static Settings Parse(string[] args, bool defaultActivate = false, int defaultBacktracks = 48, int defaultRestarts = 10)
     {
@@ -14,7 +14,7 @@ internal sealed record Settings(Theme Theme, TileStyle Style, GameMode Mode, boo
         // unsuitable when the game window must never be zoomed by the solver.
         TileStyle style = TileStyle.Standard;
         GameMode mode = GameMode.Auto;
-        bool dryRun = false, hints = false, shuffle = false, secondChance = false;
+        bool dryRun = false, hints = false, shuffle = false, secondChance = false, mcAssist = false;
         bool? activate = null;
         int maxMoves = 450, backtracks = defaultBacktracks, timeoutSeconds = 20, restarts = defaultRestarts;
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -42,6 +42,11 @@ internal sealed record Settings(Theme Theme, TileStyle Style, GameMode Mode, boo
             if (option == "--second-chance")
             {
                 secondChance = true;
+                continue;
+            }
+            if (option == "--mc-assist")
+            {
+                mcAssist = true;
                 continue;
             }
 
@@ -74,7 +79,7 @@ internal sealed record Settings(Theme Theme, TileStyle Style, GameMode Mode, boo
         }
 
         return new Settings(theme, style, mode, dryRun, hints, maxMoves, backtracks,
-            activate ?? (defaultActivate && !dryRun), timeoutSeconds, restarts, shuffle || secondChance, secondChance);
+            activate ?? (defaultActivate && !dryRun), timeoutSeconds, restarts, shuffle || secondChance, secondChance, mcAssist);
     }
 
     private static T ReadEnum<T>(string value) where T : struct, Enum

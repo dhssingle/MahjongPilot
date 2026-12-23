@@ -1638,7 +1638,7 @@ internal static class TileReader
     private static int Center(int src, float offset, int size)
         => (int)Math.Round(src / 2f + offset - size / 2f);
 
-    private static Dictionary<string, AtlasItem> ParseAtlas(string xml)
+    internal static Dictionary<string, AtlasItem> ParseAtlas(string xml)
     {
         var items = new Dictionary<string, AtlasItem>(StringComparer.OrdinalIgnoreCase);
         string[] blocks = xml.Split("<group type=\"Sgi::Graphics::Atlas::SubImage\">", StringSplitOptions.None);
@@ -1673,7 +1673,7 @@ internal static class TileReader
     private static float ReadFloat(string block, string name)
         => float.TryParse(ReadTag(block, "float", name), NumberStyles.Float, CultureInfo.InvariantCulture, out float value) ? value : 0;
 
-    private static bool DecodeDxt5(byte[] dds, out int width, out int height, out byte[] rgba)
+    internal static bool DecodeDxt5(byte[] dds, out int width, out int height, out byte[] rgba)
     {
         width = height = 0;
         rgba = [];
@@ -1761,7 +1761,37 @@ internal static class TileReader
         dest[offset + 3] = 255;
     }
 
-    private readonly record struct AtlasItem(int X, int Y, int Width, int Height, float OffsetX, float OffsetY, int SrcWidth, int SrcHeight);
+    internal readonly record struct AtlasItem(int X, int Y, int Width, int Height, float OffsetX, float OffsetY, int SrcWidth, int SrcHeight);
+
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<Theme, float> BlockedDimCache = [];
+
+    internal static float LoadBlockedDimAmount(Theme theme)
+    {
+        if (theme == Theme.Auto) return 0.3f;
+        return BlockedDimCache.GetOrAdd(theme, static th =>
+        {
+            int idx = th switch
+            {
+                Theme.Underwater => 1,
+                Theme.Tranquility => 2,
+                Theme.AutumnGlade => 3,
+                Theme.Cosmos => 4,
+                _ => 0
+            };
+            if (idx == 0) return 0.3f;
+            byte[]? bytes = GameArchive.Read($"tilesets/theme{idx}/theme{idx}.tileset");
+            if (bytes is null) return 0.3f;
+            try
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(bytes);
+                if (doc.RootElement.TryGetProperty("blockedDimAmount", out var prop)
+                    && prop.TryGetSingle(out float val) && val > 0.05f && val < 0.95f)
+                    return val;
+            }
+            catch (System.Text.Json.JsonException) { }
+            return 0.3f;
+        });
+    }
 
     private sealed class Template
     {

@@ -875,6 +875,11 @@ internal static class MovePlanner
         }
 
         int chainCount = (hasLeftAdj ? leftChain : 0) + (hasRightAdj ? rightChain : 0);
-        return score + Math.Min(chainCount * 2, 12);
+        int exact3DBonus = 0;
+        if (board.Alignment is { Layout: { } layout } && face.SlotId is { } sid && (uint)sid < (uint)layout.Slots.Length)
+        {
+            exact3DBonus = layout.Slots[sid].Z * 3 + Math.Min(layout.TransitiveBuriedCount[sid] * 2, 16);
+        }
+        return score + Math.Min(chainCount * 2, 12) + exact3DBonus;
     }
 }

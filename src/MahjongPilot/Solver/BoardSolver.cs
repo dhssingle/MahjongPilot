@@ -78,15 +78,43 @@ internal static class BoardSolver
 
         for (int i = 0; i < n; i++) zobrist[i] = GamePlayer.Mix64((ulong)(i + 1) * 0x9E3779B97F4A7C15UL);
 
+        PuzzleLayout? alignedLayout = board.Alignment?.Layout;
         for (int i = 0; i < n; i++)
         {
             Face fi = faces[i];
             int h = fi.Bounds.Height > 0 ? fi.Bounds.Height : (int)Math.Round(w * 1.35);
             Mask128 cov = Mask128.Empty, lft = Mask128.Empty, rgt = Mask128.Empty;
+            int sidI = alignedLayout is not null && fi.SlotId is { } si && (uint)si < (uint)alignedLayout.Slots.Length ? si : -1;
             for (int j = 0; j < n; j++)
             {
                 if (i == j) continue;
                 Face fj = faces[j];
+                if (sidI >= 0 && fj.SlotId is { } sj && (uint)sj < (uint)alignedLayout!.Slots.Length)
+                {
+                    TileSlot a = alignedLayout.Slots[sidI];
+                    TileSlot b = alignedLayout.Slots[sj];
+                    int dx = b.X - a.X;
+                    int dy = Math.Abs(b.Y - a.Y);
+                    if (b.Z > a.Z && Math.Abs(dx) <= 1 && dy <= 1)
+                    {
+                        cov = cov.With(j);
+                        coversWhom[j] = coversWhom[j].With(i);
+                    }
+                    else if (b.Z == a.Z && dy <= 1)
+                    {
+                        if (dx == -2)
+                        {
+                            lft = lft.With(j);
+                            sideWhom[j] = sideWhom[j].With(i);
+                        }
+                        else if (dx == 2)
+                        {
+                            rgt = rgt.With(j);
+                            sideWhom[j] = sideWhom[j].With(i);
+                        }
+                    }
+                    continue;
+                }
                 if (Overlaps(fi.Bounds, fj.Bounds))
                 {
                     if ((fj.Available && !fi.Available) || (fj.Available == fi.Available && fj.Shape > fi.Shape))

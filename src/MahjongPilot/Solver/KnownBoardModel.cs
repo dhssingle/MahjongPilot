@@ -14,6 +14,12 @@ internal sealed class KnownTile
     public int? Rank { get; set; }
     public int? RankHue { get; set; }
     public int? LightningHue { get; set; }
+    public int? LightningGroup { get; set; }
+    public int? LightningMovesLeft { get; set; }
+    public int? GridX { get; set; }
+    public int? GridY { get; set; }
+    public int? GridZ { get; set; }
+    public int? LayoutSlotId { get; set; }
     public List<int> CoveredBy { get; set; } = [];
     public List<int> LeftNeighbors { get; set; } = [];
     public List<int> RightNeighbors { get; set; } = [];
@@ -25,12 +31,17 @@ internal sealed class KnownTile
 
 internal sealed class KnownBoardModel
 {
-    internal sealed record Snapshot(KnownTile[] Tiles, int[][] ConfirmedPairs, int DeadEndCount, double ReferenceTileWidthRatio = 0);
+    internal sealed record Snapshot(KnownTile[] Tiles, int[][] ConfirmedPairs, int DeadEndCount,
+        double ReferenceTileWidthRatio = 0, bool HasExactTopology = false,
+        bool IsFullDealSeeded = false, string? LayoutKey = null);
 
     public List<KnownTile> Tiles { get; } = [];
     public List<int[]> ConfirmedPairs { get; } = [];
     public int DeadEndCount { get; set; }
     public double ReferenceTileWidthRatio { get; set; }
+    public bool HasExactTopology { get; set; }
+    public bool IsFullDealSeeded { get; set; }
+    public string? LayoutKey { get; set; }
     public bool HasTiles => Tiles.Count > 0;
 
     public void Reset()
@@ -39,6 +50,89 @@ internal sealed class KnownBoardModel
         ConfirmedPairs.Clear();
         DeadEndCount = 0;
         ReferenceTileWidthRatio = 0;
+        HasExactTopology = false;
+        IsFullDealSeeded = false;
+        LayoutKey = null;
+    }
+
+    public void SeedFromLayout(PuzzleLayout layout, BoardProjection projection, Rectangle boardArea)
+    {
+        Reset();
+        HasExactTopology = true;
+        IsFullDealSeeded = false;
+        LayoutKey = layout.Key;
+        if (boardArea.Width > 0 && projection.TileWidth > 0)
+            ReferenceTileWidthRatio = projection.TileWidth / (double)boardArea.Width;
+        for (int i = 0; i < layout.Slots.Length; i++)
+        {
+            TileSlot s = layout.Slots[i];
+            Point center = projection.ProjectCenter(s.X, s.Y, s.Z);
+            var (nx, ny) = projection.TileWidth > 0
+                ? DeadEndMemory.Normalize(center, boardArea, projection.TileWidth)
+                : (s.X * 0.5, s.Y * 0.5);
+            Tiles.Add(new KnownTile
+            {
+                Id = i,
+                NormX = nx,
+                NormY = ny,
+                Kind = FaceKind.Dark,
+                GridX = s.X,
+                GridY = s.Y,
+                GridZ = s.Z,
+                LayoutSlotId = i,
+                CoveredBy = [.. layout.CoveredBy[i]],
+                LeftNeighbors = [.. layout.LeftNeighbors[i]],
+                RightNeighbors = [.. layout.RightNeighbors[i]],
+                SeenInitially = layout.InitiallyExposed[i],
+                ConfirmedPlayable = layout.InitiallyFree[i]
+            });
+        }
+    }
+
+    public void SeedFromDailyDeal(DailyChallengeDeal deal, BoardProjection? projection, Rectangle boardArea)
+    {
+        Reset();
+        PuzzleLayout layout = deal.ToPuzzleLayout();
+        HasExactTopology = true;
+        IsFullDealSeeded = true;
+        LayoutKey = layout.Key;
+        if (projection is { TileWidth: > 0 } p && boardArea.Width > 0)
+            ReferenceTileWidthRatio = p.TileWidth / (double)boardArea.Width;
+        for (int i = 0; i < deal.Tiles.Length; i++)
+        {
+            DealTile dt = deal.Tiles[i];
+            double nx, ny;
+            if (projection is { TileWidth: > 0 } proj)
+            {
+                Point center = proj.ProjectCenter(dt.X, dt.Y, dt.Z);
+                (nx, ny) = DeadEndMemory.Normalize(center, boardArea, proj.TileWidth);
+            }
+            else
+            {
+                nx = dt.X * 0.5;
+                ny = dt.Y * 0.5;
+            }
+            Tiles.Add(new KnownTile
+            {
+                Id = i,
+                NormX = nx,
+                NormY = ny,
+                Kind = dt.Kind,
+                Name = dt.Name,
+                NameScore = dt.Name is not null ? 1.0f : 0f,
+                LightningGroup = dt.LightningGroup,
+                LightningMovesLeft = dt.LightningMovesLeft,
+                GridX = dt.X,
+                GridY = dt.Y,
+                GridZ = dt.Z,
+                LayoutSlotId = i,
+                CoveredBy = [.. layout.CoveredBy[i]],
+                LeftNeighbors = [.. layout.LeftNeighbors[i]],
+                RightNeighbors = [.. layout.RightNeighbors[i]],
+                SeenInitially = layout.InitiallyExposed[i],
+                ConfirmedPlayable = layout.InitiallyFree[i]
+            });
+        }
     }
 
     public Snapshot ToSnapshot()
@@ -54,6 +148,12 @@ internal sealed class KnownBoardModel
             Rank = t.Rank,
             RankHue = t.RankHue,
             LightningHue = t.LightningHue,
+            LightningGroup = t.LightningGroup,
+            LightningMovesLeft = t.LightningMovesLeft,
+            GridX = t.GridX,
+            GridY = t.GridY,
+            GridZ = t.GridZ,
+            LayoutSlotId = t.LayoutSlotId,
             CoveredBy = [.. t.CoveredBy],
             LeftNeighbors = [.. t.LeftNeighbors],
             RightNeighbors = [.. t.RightNeighbors],
@@ -64,7 +164,8 @@ internal sealed class KnownBoardModel
         }).ToArray();
 
         var pairCopies = ConfirmedPairs.Select(p => (int[])[p[0], p[1]]).ToArray();
-        return new Snapshot(tileCopies, pairCopies, DeadEndCount, ReferenceTileWidthRatio);
+        return new Snapshot(tileCopies, pairCopies, DeadEndCount, ReferenceTileWidthRatio,
+            HasExactTopology, IsFullDealSeeded, LayoutKey);
     }
 
     public void MergeSnapshot(Snapshot? snapshot)
@@ -78,6 +179,9 @@ internal sealed class KnownBoardModel
 
         if (Tiles.Count == 0)
         {
+            HasExactTopology = snapshot.HasExactTopology;
+            IsFullDealSeeded = snapshot.IsFullDealSeeded;
+            LayoutKey = snapshot.LayoutKey;
             foreach (KnownTile t in snapshot.Tiles)
             {
                 Tiles.Add(new KnownTile
@@ -91,6 +195,12 @@ internal sealed class KnownBoardModel
                     Rank = t.Rank,
                     RankHue = t.RankHue,
                     LightningHue = t.LightningHue,
+                    LightningGroup = t.LightningGroup,
+                    LightningMovesLeft = t.LightningMovesLeft,
+                    GridX = t.GridX,
+                    GridY = t.GridY,
+                    GridZ = t.GridZ,
+                    LayoutSlotId = t.LayoutSlotId,
                     CoveredBy = t.CoveredBy is not null ? [.. t.CoveredBy] : [],
                     LeftNeighbors = t.LeftNeighbors is not null ? [.. t.LeftNeighbors] : [],
                     RightNeighbors = t.RightNeighbors is not null ? [.. t.RightNeighbors] : [],
@@ -239,7 +349,7 @@ internal sealed class KnownBoardModel
             {
                 Initialized = true;
                 int checkWidth = EffectiveTileWidth(board.TileWidth, boardArea);
-                if (Model.Tiles.Count > 0 && board.Faces.Length >= 8)
+                if (!Model.HasExactTopology && Model.Tiles.Count > 0 && board.Faces.Length >= 8)
                 {
                     var initialTiles = Model.Tiles.Where(t => t.SeenInitially).ToList();
                     if (initialTiles.Count > 0)
@@ -294,15 +404,32 @@ internal sealed class KnownBoardModel
             foreach (Face face in orderedFaces)
             {
                 var (nx, ny) = DeadEndMemory.Normalize(face.Center, boardArea, effectiveWidth);
-                KnownTile? matched = FindBestActiveTile(nx, ny, face, claimedOnFrame);
+                KnownTile? matched = null;
+                if (Model.HasExactTopology && face.SlotId is { } slotId
+                    && slotId >= 0 && slotId < Model.Tiles.Count
+                    && !RemovedIds.Contains(slotId) && !claimedOnFrame.Contains(slotId))
+                {
+                    matched = Model.Tiles[slotId];
+                }
+                matched ??= FindBestActiveTile(nx, ny, face, claimedOnFrame);
 
                 if (matched is not null)
                 {
                     claimedOnFrame.Add(matched.Id);
-                    if (RefineTile(matched, face, nx, ny)) modelChanged = true;
+                    if (Model.IsFullDealSeeded)
+                    {
+                        matched.NormX = nx;
+                        matched.NormY = ny;
+                        if (face.Lightning is { } lt && !matched.LightningHue.HasValue)
+                            matched.LightningHue = lt.Hue;
+                    }
+                    else if (RefineTile(matched, face, nx, ny))
+                    {
+                        modelChanged = true;
+                    }
                     frameMatches.Add((matched.Id, face, nx, ny));
                 }
-                else
+                else if (!Model.HasExactTopology)
                 {
                     if (Model.Tiles.Count >= 192) continue;
                     bool immediate = RemovedIds.Count == 0 || HasCausalCover(nx, ny, face, frameMatches);
@@ -335,30 +462,31 @@ internal sealed class KnownBoardModel
                 LastMatchedFaces[id] = face;
             }
 
-            // Empirical blocker pruning: any tile the game reports as Available=true cannot be
-            // covered by an alive tile, and cannot be simultaneously blocked on both left and right
-            // by alive same-layer neighbors.
-            foreach (var (id, face, _, _) in frameMatches)
+            // Empirical blocker pruning applies only when topology was inferred from 2D pixels.
+            if (!Model.HasExactTopology)
             {
-                if (!face.Available) continue;
-                KnownTile tile = Model.Tiles[id];
-
-                for (int ci = tile.CoveredBy.Count - 1; ci >= 0; ci--)
+                foreach (var (id, face, _, _) in frameMatches)
                 {
-                    int coverId = tile.CoveredBy[ci];
-                    if (!RemovedIds.Contains(coverId))
+                    if (!face.Available) continue;
+                    KnownTile tile = Model.Tiles[id];
+
+                    for (int ci = tile.CoveredBy.Count - 1; ci >= 0; ci--)
                     {
-                        tile.CoveredBy.RemoveAt(ci);
-                        modelChanged = true;
+                        int coverId = tile.CoveredBy[ci];
+                        if (!RemovedIds.Contains(coverId))
+                        {
+                            tile.CoveredBy.RemoveAt(ci);
+                            modelChanged = true;
+                        }
                     }
-                }
 
-                var aliveLeft = tile.LeftNeighbors.Where(n => !RemovedIds.Contains(n)).ToList();
-                var aliveRight = tile.RightNeighbors.Where(n => !RemovedIds.Contains(n)).ToList();
-                if (aliveLeft.Count > 0 && aliveRight.Count > 0)
-                {
-                    if (PruneImpossibleSideBlockers(tile, face, aliveLeft, aliveRight))
-                        modelChanged = true;
+                    var aliveLeft = tile.LeftNeighbors.Where(n => !RemovedIds.Contains(n)).ToList();
+                    var aliveRight = tile.RightNeighbors.Where(n => !RemovedIds.Contains(n)).ToList();
+                    if (aliveLeft.Count > 0 && aliveRight.Count > 0)
+                    {
+                        if (PruneImpossibleSideBlockers(tile, face, aliveLeft, aliveRight))
+                            modelChanged = true;
+                    }
                 }
             }
 
@@ -404,6 +532,11 @@ internal sealed class KnownBoardModel
         {
             bool changed = false;
             bool wasPlayable = tile.ConfirmedPlayable;
+            if (tile.Kind == FaceKind.Dark && face.Kind != FaceKind.Dark)
+            {
+                tile.Kind = face.Kind;
+                changed = true;
+            }
             if (face.Available)
             {
                 if (!tile.ConfirmedPlayable)
@@ -606,6 +739,11 @@ internal sealed class KnownBoardModel
 
         private int ResolveFaceId(Face face, int tileWidth, Rectangle boardArea, int excluded)
         {
+            if (Model.HasExactTopology && face.SlotId is { } sid
+                && sid >= 0 && sid < Model.Tiles.Count && sid != excluded && !RemovedIds.Contains(sid))
+            {
+                return sid;
+            }
             foreach (var (id, matched) in LastMatchedFaces)
             {
                 if (id != excluded && ReferenceEquals(matched, face))
@@ -688,6 +826,14 @@ internal sealed class KnownBoardModel
             foreach (int id in RemovedIds)
                 if ((uint)id < 192u) mask = mask.With(id);
             return mask;
+        }
+
+        public bool[] BuildRemovedArray(int length)
+        {
+            var removed = new bool[length];
+            foreach (int id in RemovedIds)
+                if ((uint)id < (uint)length) removed[id] = true;
+            return removed;
         }
 
         public Dictionary<(int MinId, int MaxId), Move> MapLiveLegalPairs(Move[] moves, BoardView board, Rectangle boardArea)

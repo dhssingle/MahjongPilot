@@ -16,15 +16,17 @@ internal sealed record Face(Rectangle Bounds, FaceKind Kind, bool Available, flo
     public LightningCounter? Lightning { get; init; }
     public string? Name { get; init; }
     public float NameScore { get; init; }
+    public int? SlotId { get; init; }
+    public (int X, int Y, int Z)? GridPos { get; init; }
     public Point Center => new(Bounds.X + Bounds.Width / 2, Bounds.Y + Bounds.Height / 2);
 }
-internal sealed record BoardView(Theme Theme, Face[] Faces, int TileWidth);
+internal sealed record BoardView(Theme Theme, Face[] Faces, int TileWidth, LayoutAlignment? Alignment = null);
 internal readonly record struct Candidate(Rectangle Bounds, FaceKind Kind, bool Available, double Shape, FaceKind FallbackKind = FaceKind.Dark);
 
 internal sealed class BoardReader
 {
     private GameTextReader? textReader;
-    public BoardView Read(PixelImage image, Rectangle boardArea, Theme theme, TileStyle style, CancellationToken token, int hudCenter = -1, LightningCounter[]? lightning = null, bool recovery = false, bool allowGold = true)
+    public BoardView Read(PixelImage image, Rectangle boardArea, Theme theme, TileStyle style, CancellationToken token, int hudCenter = -1, LightningCounter[]? lightning = null, bool recovery = false, bool allowGold = true, PuzzleLayout? knownLayout = null, bool[]? removedSlots = null)
     {
         if (boardArea.Width < 90 || boardArea.Height < 90
             || !new Rectangle(0, 0, image.Width, image.Height).Contains(boardArea))
@@ -253,7 +255,170 @@ internal sealed class BoardReader
             }
             if (realigned || recoveredFlowers || recoveredResidual) TileReader.Assign(image, faces, theme, style);
         }
-        return new BoardView(theme, faces.OrderBy(f => f.Bounds.Y).ThenBy(f => f.Bounds.X).ToArray(), width);
+
+        LayoutAlignment? alignment = null;
+        if (knownLayout is not null && faces.Count >= 4 && width > 0)
+        {
+            alignment = ApplyLayoutRefinement(image, boardArea, width, nominalHeight, faces, theme, style,
+                allowGold, knownLayout, removedSlots, lightning, text, token);
+        }
+
+        Face[] ordered = faces.OrderBy(f => f.Bounds.Y).ThenBy(f => f.Bounds.X).ToArray();
+        if (alignment is not null)
+        {
+            // Remap SlotByFaceIndex / FaceIndexBySlot after sorting faces.
+            var slotByOrdered = new int[ordered.Length];
+            var faceBySlot = new Dictionary<int, int>(ordered.Length);
+            for (int i = 0; i < ordered.Length; i++)
+            {
+                if (ordered[i].SlotId is { } sid)
+                {
+                    slotByOrdered[i] = sid;
+                    faceBySlot[sid] = i;
+                }
+                else
+                {
+                    slotByOrdered[i] = -1;
+                }
+            }
+            alignment = alignment with { SlotByFaceIndex = slotByOrdered, FaceIndexBySlot = faceBySlot };
+        }
+        return new BoardView(theme, ordered, width, alignment);
+    }
+
+    private static LayoutAlignment? ApplyLayoutRefinement(
+        PixelImage image, Rectangle boardArea, int width, int nominalHeight,
+        List<Face> faces, Theme theme, TileStyle style, bool allowGold,
+        PuzzleLayout layout, bool[]? removedSlots, LightningCounter[]? lightning,
+        GameTextReader? text, CancellationToken token)
+    {
+        LayoutAlignment? alignment = LayoutMatcher.FitKnownLayout(layout, faces.ToArray(), width, nominalHeight, removedSlots);
+        if (alignment is null) return null;
+
+        var faceBySlot = new Dictionary<int, int>(alignment.FaceIndexBySlot);
+        for (int i = 0; i < faces.Count; i++)
+        {
+            int sid = alignment.SlotByFaceIndex[i];
+            if (sid >= 0)
+            {
+                TileSlot s = layout.Slots[sid];
+                faces[i] = faces[i] with { SlotId = sid, GridPos = (s.X, s.Y, s.Z) };
+            }
+        }
+
+        // Recover missing active exposed slots directly at their projected 3D coordinates.
+        bool recoveredAny = false;
+        var recoveredIndices = new List<int>();
+        for (int sid = 0; sid < layout.Slots.Length; sid++)
+        {
+            if (faceBySlot.ContainsKey(sid)) continue;
+            if (removedSlots is not null && sid < removedSlots.Length && removedSlots[sid]) continue;
+            bool coveredByVisible = false;
+            foreach (int cov in layout.CoveredBy[sid])
+            {
+                if (faceBySlot.ContainsKey(cov)
+                    || (removedSlots is not null && cov < removedSlots.Length && !removedSlots[cov]))
+                {
+                    coveredByVisible = true;
+                    break;
+                }
+            }
+            if (coveredByVisible) continue;
+
+            TileSlot s = layout.Slots[sid];
+            Rectangle rect = alignment.Projection.ProjectBounds(s.X, s.Y, s.Z);
+            if (!boardArea.Contains(rect) || InControlArea(rect, boardArea) || SitsOnUndoTray(image, rect, boardArea))
+                continue;
+            bool overlapsExisting = false;
+            for (int fi = 0; fi < faces.Count; fi++)
+            {
+                if (Overlap(faces[fi].Bounds, rect) > 0.45) { overlapsExisting = true; break; }
+            }
+            if (overlapsExisting) continue;
+
+            if (ProbeProjectedSlot(image, rect, theme, style, allowGold, lightning, text, token) is { } recovered)
+            {
+                int idx = faces.Count;
+                faces.Add(recovered with { SlotId = sid, GridPos = (s.X, s.Y, s.Z) });
+                faceBySlot[sid] = idx;
+                recoveredIndices.Add(idx);
+                recoveredAny = true;
+            }
+        }
+
+        if (recoveredAny)
+        {
+            RefineBoardAvailability(image, faces, theme);
+            TileReader.Assign(image, faces, theme, style);
+            // Drop recovered regular tiles that failed template confirmation so we never hallucinate removed slots.
+            for (int ri = recoveredIndices.Count - 1; ri >= 0; ri--)
+            {
+                int idx = recoveredIndices[ri];
+                Face f = faces[idx];
+                if (f.Kind == FaceKind.Regular && (string.IsNullOrEmpty(f.Name) || f.NameScore < 0.56f))
+                {
+                    if (f.SlotId is { } dropSid) faceBySlot.Remove(dropSid);
+                    faces.RemoveAt(idx);
+                }
+            }
+            // Rebuild faceBySlot indices if any removed.
+            faceBySlot.Clear();
+            for (int i = 0; i < faces.Count; i++)
+                if (faces[i].SlotId is { } sid) faceBySlot[sid] = i;
+        }
+
+        // Enforce exact 3D cover occlusion: a tile covered by any visible higher-layer tile cannot be available.
+        for (int i = 0; i < faces.Count; i++)
+        {
+            if (faces[i].SlotId is not { } sid || !faces[i].Available) continue;
+            foreach (int cov in layout.CoveredBy[sid])
+            {
+                if (faceBySlot.ContainsKey(cov))
+                {
+                    faces[i] = faces[i] with { Available = false };
+                    break;
+                }
+            }
+        }
+
+        return alignment;
+    }
+
+    private static Face? ProbeProjectedSlot(
+        PixelImage image, Rectangle rect, Theme theme, TileStyle style, bool allowGold,
+        LightningCounter[]? lightning, GameTextReader? text, CancellationToken token)
+    {
+        int brightReg = 0, brightAmber = 0, brightGreen = 0, total = 0;
+        for (int yi = 2; yi <= 8; yi += 2)
+        for (int xi = 2; xi <= 6; xi += 2)
+        {
+            int px = rect.X + rect.Width * xi / 8;
+            int py = rect.Y + rect.Height * yi / 10;
+            if ((uint)px >= (uint)image.Width || (uint)py >= (uint)image.Height) continue;
+            total++;
+            var (pk, avail) = Classify(image.GetUnchecked(px, py), theme);
+            if (!avail) continue;
+            if (pk == FaceKind.Regular) brightReg++;
+            else if (pk == FaceKind.Amber) brightAmber++;
+            else if (pk == FaceKind.Green) brightGreen++;
+        }
+        if (total < 6) return null;
+
+        if (lightning is { Length: > 0 } && text is not null && LightningReader.LooksLikeLightningFace(image, rect)
+            && LightningReader.ReadTile(image, rect, lightning, text, token) is { } counter)
+        {
+            return new Face(rect, FaceKind.Lightning, true, ReadPattern(image, rect, style), 175) { Lightning = counter };
+        }
+        if (brightAmber >= 5 && brightAmber >= brightReg && brightAmber >= brightGreen)
+        {
+            FaceKind k = allowGold && LooksLikeGoldFace(image, rect) ? FaceKind.Gold : FaceKind.Amber;
+            return new Face(rect, k, true, ReadPattern(image, rect, style), 175);
+        }
+        if (brightGreen >= 5 && brightGreen >= brightReg)
+            return new Face(rect, FaceKind.Green, true, ReadPattern(image, rect, style), 175);
+        if (brightReg >= 6)
+            return new Face(rect, FaceKind.Regular, true, ReadPattern(image, rect, style), 175);
+        return null;
     }
 
     private static bool OverlapsSameColumnBelow(Face face, List<Face> faces, int width, int nominalHeight)

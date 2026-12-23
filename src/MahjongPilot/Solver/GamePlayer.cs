@@ -8,10 +8,13 @@ namespace MahjongPilot.Solver;
 
 internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, Settings settings, CancellationToken token,
     RunControl? control = null, DeadEndMemory? carriedMemory = null,
-    GamePlayer.ClassicBudget? carriedClassicBudget = null, string? unresolvedDirectory = null)
+    GamePlayer.ClassicBudget? carriedClassicBudget = null, string? unresolvedDirectory = null,
+    PuzzleLayout? knownLayout = null, DailyChallengeDeal? mcDeal = null)
 {
     private readonly HudReader hudReader = new();
     private readonly BoardReader boardReader = new();
+    private PuzzleLayout? lockedLayout = mcDeal?.ToPuzzleLayout() ?? knownLayout;
+    private bool layoutInitialized;
     private int applied, rereads, consecutiveSkips, undoRescues, dailyBacktracks;
     private readonly ClassicBudget classicBudget = carriedClassicBudget ?? new(settings.Backtracks);
     private Face[] lightningPreview = [];
@@ -1178,9 +1181,71 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
     private State ReadBoard(PixelImage image, Hud hud, bool recovery = false)
     {
         bool allowGold = hud.Mode is GameMode.GoldenTiles or GameMode.Auto;
-        var board = boardReader.Read(image, hud.Board, settings.Theme, settings.Style, token, hud.ThemeSampleY, hud.Counters, recovery, allowGold);
+        bool[]? removedSlots = lockedLayout is not null && boardTracker is not null
+            ? boardTracker.BuildRemovedArray(lockedLayout.Slots.Length)
+            : null;
+        var board = boardReader.Read(image, hud.Board, settings.Theme, settings.Style, token, hud.ThemeSampleY,
+            hud.Counters, recovery, allowGold, knownLayout: lockedLayout, removedSlots: removedSlots);
         if (lightningPreview.Length > 0)
             board = AddVisibleLightning(image, hud, board);
+
+        if (!layoutInitialized && board.Faces.Length >= 6 && board.TileWidth > 0)
+        {
+            layoutInitialized = true;
+            if (mcDeal is not null && lockedLayout is not null)
+            {
+                LayoutAlignment? dealAlign = LayoutMatcher.FitKnownLayout(
+                    lockedLayout, board.Faces, board.TileWidth, removedSlots: removedSlots, dealHint: mcDeal);
+                if (dealAlign is not null)
+                {
+                    if (!deadEndMemory.BoardModel.IsFullDealSeeded
+                        || !string.Equals(deadEndMemory.BoardModel.LayoutKey, lockedLayout.Key, StringComparison.OrdinalIgnoreCase))
+                    {
+                        deadEndMemory.BoardModel.SeedFromDailyDeal(mcDeal, dealAlign.Projection, hud.Board);
+                        modelDirty = true;
+                    }
+                    Face[] tagged = new Face[board.Faces.Length];
+                    for (int i = 0; i < board.Faces.Length; i++)
+                    {
+                        int sid = dealAlign.SlotByFaceIndex[i];
+                        tagged[i] = sid >= 0
+                            ? board.Faces[i] with { SlotId = sid, GridPos = (lockedLayout.Slots[sid].X, lockedLayout.Slots[sid].Y, lockedLayout.Slots[sid].Z) }
+                            : board.Faces[i];
+                    }
+                    board = board with { Faces = tagged, Alignment = dealAlign };
+                    Console.Error.WriteLine($"[mc-assist] Aligned {mcDeal.Date:yyyy-MM-dd} {mcDeal.Mode} ({lockedLayout.Key}, rms={dealAlign.RmsError:F1}px, inliers={dealAlign.InlierRatio:P0}).");
+                }
+            }
+            else
+            {
+                LayoutAlignment? align = board.Alignment;
+                if (lockedLayout is null)
+                {
+                    align = LayoutMatcher.IdentifyLayout(board.Faces, board.TileWidth, expectedRemaining: hud.Remaining);
+                    if (align is not null)
+                    {
+                        lockedLayout = align.Layout;
+                        Face[] tagged = new Face[board.Faces.Length];
+                        for (int i = 0; i < board.Faces.Length; i++)
+                        {
+                            int sid = align.SlotByFaceIndex[i];
+                            tagged[i] = sid >= 0
+                                ? board.Faces[i] with { SlotId = sid, GridPos = (lockedLayout.Slots[sid].X, lockedLayout.Slots[sid].Y, lockedLayout.Slots[sid].Z) }
+                                : board.Faces[i];
+                        }
+                        board = board with { Faces = tagged, Alignment = align };
+                        Console.Error.WriteLine($"[layout-3d] Identified {lockedLayout.Key} (rms={align.RmsError:F1}px, inliers={align.InlierRatio:P0}).");
+                    }
+                }
+                if (lockedLayout is not null && align is not null && UsesOfflineDealModel(hud.Mode)
+                    && !deadEndMemory.BoardModel.HasExactTopology)
+                {
+                    deadEndMemory.BoardModel.SeedFromLayout(lockedLayout, align.Projection, hud.Board);
+                    modelDirty = true;
+                }
+            }
+        }
+
         if (boardTracker is null && UsesOfflineDealModel(hud.Mode))
             boardTracker = deadEndMemory.BoardModel.StartRun();
         if (boardTracker is not null && boardTracker.ObserveBoard(board, hud.Board, hud.Mode))
@@ -1223,7 +1288,8 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
     {
         if (boardTracker is null || moves.Length == 0) return false;
         if (!deadEndMemory.BoardModel.HasTiles
-            || (deadEndMemory.EpisodeCount == 0 && deadEndMemory.BoardModel.DeadEndCount == 0))
+            || (!deadEndMemory.BoardModel.IsFullDealSeeded
+                && deadEndMemory.EpisodeCount == 0 && deadEndMemory.BoardModel.DeadEndCount == 0))
             return false;
 
         var livePairs = boardTracker.MapLiveLegalPairs(moves, board, hud.Board);

@@ -14,7 +14,7 @@ internal static class DailyCommand
     private const string Usage = """
         Usage: MahjongPilot daily (--all-unfinished | --date YYYY-MM-DD) [--dry-run]
                [--activate | --no-activate] [--timeout-seconds N] [--output DIR]
-               [--theme THEME] [--style STYLE] [--max-moves N] [--backtracks N] [--restarts N] [--hints]
+               [--theme THEME] [--style STYLE] [--max-moves N] [--backtracks N] [--restarts N] [--hints] [--mc-assist]
         """;
 
     internal sealed record Result(DateOnly Date, GameMode Mode, string? Difficulty, string Status,
@@ -231,9 +231,17 @@ internal static class DailyCommand
                             $"starting {date:yyyy-MM-dd} {mode}");
                     }
                     messages.WriteLine($"Playing {date:yyyy-MM-dd} {mode} {difficulty}.");
+                    DailyChallengeDeal? mcDeal = null;
+                    if (playSettings.McAssist)
+                    {
+                        if (MonthlyChallengeArchive.TryGetDeal(date, mode, out mcDeal) && mcDeal is not null)
+                            messages.WriteLine($"[mc-assist] Loaded .mc deal {date:yyyy-MM-dd} {mode} ({mcDeal.PuzzleKey}, {mcDeal.Tiles.Length} tiles).");
+                        else
+                            messages.WriteLine($"[mc-assist] No local .mc archive found for {date:yyyy-MM-dd} {mode}; falling back to pure vision.");
+                    }
                     messages.Flush();
                     var (code, moves, reason) = nav.Play(mode, playSettings,
-                        $"{date:yyyy-MM-dd}-{mode}-{difficulty}");
+                        $"{date:yyyy-MM-dd}-{mode}-{difficulty}", mcDeal);
                     if (code == 0)
                     {
                         nav.DismissUntil(screen => HasDailyTabs(screen, today), "returning from the challenge", allowLeave: false);

@@ -22,7 +22,7 @@ internal sealed class GameNavigator(
         => screen.StartChallenge() is null && !screen.HasLeavePrompt() && hud.Read(screen.Image, mode, token) is not null;
 
     public (int ExitCode, int Moves, string? Reason) Play(GameMode mode, Settings settings,
-        string? challengeKey = null)
+        string? challengeKey = null, DailyChallengeDeal? mcDeal = null)
     {
         ThrowIfStopped();
         DeadEndMemory recorded = MemoryFor(mode, challengeKey);
@@ -88,7 +88,7 @@ internal sealed class GameNavigator(
                         Mode = mode,
                         DryRun = false,
                         MaxMoves = settings.MaxMoves
-                    }, budget.Token, control, recorded, unresolvedDirectory: unresolvedDirectory);
+                    }, budget.Token, control, recorded, unresolvedDirectory: unresolvedDirectory, mcDeal: mcDeal);
                     exitCode = activePlayer.Run();
                     moves += activePlayer.AppliedMoves;
                     if (activePlayer.NeedsRetry)
