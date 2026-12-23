@@ -119,15 +119,38 @@ internal static class MovePlanner
         }
     }
 
+    internal static SuitGroup ClassifySuitByName(string? name, FaceKind kind)
+    {
+        if (kind == FaceKind.Amber) return SuitGroup.Season;
+        if (kind == FaceKind.Green) return SuitGroup.Flower;
+        if (kind != FaceKind.Regular || string.IsNullOrEmpty(name)) return SuitGroup.Unknown;
+        if (name.EndsWith('萬')) return SuitGroup.Character;
+        if (name.EndsWith('筒')) return SuitGroup.Dot;
+        if (name.EndsWith('条')) return SuitGroup.Bamboo;
+        if (name is "東" or "南" or "西" or "北") return SuitGroup.Wind;
+        if (name is "中" or "發" or "白") return SuitGroup.Dragon;
+        return SuitGroup.Unknown;
+    }
+
     internal static SuitGroup ClassifySuit(Face face)
     {
-        if (face.Kind == FaceKind.Amber) return SuitGroup.Season;
-        if (face.Kind == FaceKind.Green) return SuitGroup.Flower;
-        if (face.Kind != FaceKind.Regular || face.Pattern.Length < 22 * 28 * 3) return SuitGroup.Unknown;
+        if (face.Kind is FaceKind.Amber or FaceKind.Green)
+            return ClassifySuitByName(face.Name, face.Kind);
+        if (face.Kind != FaceKind.Regular) return SuitGroup.Unknown;
+        if (face.NameScore >= .55f && !string.IsNullOrEmpty(face.Name))
+        {
+            SuitGroup byName = ClassifySuitByName(face.Name, face.Kind);
+            if (byName != SuitGroup.Unknown) return byName;
+        }
+        return ClassifySuitFromPattern(face.Pattern);
+    }
+
+    internal static SuitGroup ClassifySuitFromPattern(float[] p)
+    {
+        if (p.Length < 22 * 28 * 3) return SuitGroup.Unknown;
 
         int ink = 0, inkTop = 0, centerInk = 0, midColInk = 0, outerColInk = 0;
         int red = 0, redTop = 0, redBot = 0, green = 0, brown = 0, blue = 0, blueTop = 0;
-        float[] p = face.Pattern;
         for (int y = 2; y <= 25; y++)
         for (int x = 2; x <= 19; x++)
         {
@@ -263,6 +286,11 @@ internal static class MovePlanner
                     : namedPair ? .04
                     : similarity.GetDistance(idxA, freeIndices[j], maxPossibleLimit);
                 if (namesDisagree && distance < .08) continue;
+                if (namesDisagree
+                    && ((a.NameScore >= .70f && b.NameScore >= .70f)
+                        || (a.Name is "一萬" or "二萬" or "三萬" && b.Name is "一萬" or "二萬" or "三萬"
+                            && a.NameScore >= .65f && b.NameScore >= .65f)))
+                    continue;
                 bool uncertain = namesDisagree;
                 if (!namedPair && distance > limit)
                 {
@@ -387,11 +415,13 @@ internal static class MovePlanner
         {
             Face first = faces[i];
             if (first.Available || free.Contains(i)) continue;
+            if (HasBothSideNeighbors(first, faces, tileWidth)) continue;
             for (int j = 0; j < faces.Length; j++)
             {
                 if (i == j || !faces[j].Available || pairs.Any(move => move.SameSlots(new Move(first, faces[j], 0, false, 0)))) continue;
                 Face second = faces[j];
                 if (first.Kind != second.Kind) continue;
+                if (NamesDisagree(first, second)) continue;
                 if (Overlaps(first.Bounds, second.Bounds)
                     && !CanPairAcrossStaggeredOverlap(first, second, tileWidth)) continue;
                 if (first.Kind == FaceKind.Gold && mode != GameMode.GoldenTiles) continue;
@@ -404,12 +434,29 @@ internal static class MovePlanner
                 {
                     double distance = NamesAgree(first, second)
                         ? .04
-                        : similarity.GetDistance(i, j, .70);
-                    if (double.IsPositiveInfinity(distance) || distance > .70) continue;
+                        : similarity.GetDistance(i, j, .28);
+                    if (double.IsPositiveInfinity(distance) || distance > .28) continue;
                 }
                 pairs.Add(new Move(first, second, .30, first.Kind is FaceKind.Gold or FaceKind.Lightning, -1000, true));
             }
         }
+    }
+
+    private static bool HasBothSideNeighbors(Face target, Face[] faces, int tileWidth)
+    {
+        int h = target.Bounds.Height > 0 ? target.Bounds.Height : (int)Math.Round(tileWidth * 1.35);
+        bool hasLeft = false, hasRight = false;
+        for (int k = 0; k < faces.Length; k++)
+        {
+            Face other = faces[k];
+            if (ReferenceEquals(other, target)) continue;
+            if (Math.Abs(other.Center.Y - target.Center.Y) >= h * .72) continue;
+            int dx = other.Center.X - target.Center.X;
+            if (dx <= -tileWidth * .45 && dx >= -tileWidth * 1.35) hasLeft = true;
+            else if (dx >= tileWidth * .45 && dx <= tileWidth * 1.35) hasRight = true;
+            if (hasLeft && hasRight) return true;
+        }
+        return false;
     }
 
     private static void RecordPointMin(Dictionary<Point, (double Best, double Second, Move? BestMove)> map, Point pt, Move move)
@@ -581,9 +628,11 @@ internal static class MovePlanner
         int dx = Math.Abs(a.Center.X - b.Center.X);
         int minWidth = Math.Min(a.Bounds.Width, b.Bounds.Width);
         int minHeight = Math.Min(a.Bounds.Height, b.Bounds.Height);
-        return dx >= Math.Max(4, tileWidth * .16)
+        return (dx >= Math.Max(4, tileWidth * .16)
             && hit.Width <= minWidth * .86
-            && hit.Height <= minHeight * .48;
+            && hit.Height <= minHeight * .48)
+            || (dx >= Math.Max(8, tileWidth * .55)
+            && hit.Width <= minWidth * .38);
     }
 
     private static void EnhancePairs(List<Move> pairs, Face[] free, BoardView board, GameMode mode, SuitGroup activeSuit,
@@ -700,7 +749,7 @@ internal static class MovePlanner
             // ScoreAttack: maintain active same-suit multiplier chain or start the richest available suit.
             if (mode == GameMode.ScoreAttack && pairSuit != SuitGroup.Unknown)
             {
-                if (pairSuit == activeSuit) bonus += 85;
+                if (pairSuit == activeSuit) bonus += 110;
                 else bonus += 16 * Math.Min(4, suitPairCounts.GetValueOrDefault(pairSuit)) + (freedSameSuit ? 10 : 0);
             }
 

@@ -16,6 +16,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
     private readonly ClassicBudget classicBudget = carriedClassicBudget ?? new(settings.Backtracks);
     private Face[] lightningPreview = [];
     private MovePlanner.SuitGroup lastScoreSuit;
+    private int scoreStreak;
     private readonly DeadEndMemory deadEndMemory = carriedMemory ?? new();
     private readonly List<Point> knownSlots = [];
     private int slotScale;
@@ -172,7 +173,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
             {
                 if (CanRecoverClassic(state.Hud.Mode) && TryRecoverClassic(history, ref state))
                     continue;
-                if (applied > 0)
+                if (applied > 0 || (state.Hud.Mode is GameMode.DailyClassic or GameMode.Classic && state.Board.Faces.Length == 0))
                 {
                     if (IsCascadeOrWin(state.Image, state.Hud.Mode))
                     {
@@ -187,7 +188,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                         return 0;
                     }
                     if (state.Hud.Mode is GameMode.DailyClassic or GameMode.Classic
-                        && applied >= 15 && state.Board.Faces.Length <= 18)
+                        && (state.Board.Faces.Length == 0 || (applied >= 15 && state.Board.Faces.Length <= 18)))
                     {
                         WaitMs(180);
                         using var liveCheck2 = desktop.Capture(window);
@@ -731,7 +732,16 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
         {
             var suit = MovePlanner.ClassifySuit(move.First);
             if (suit == MovePlanner.SuitGroup.Unknown) suit = MovePlanner.ClassifySuit(move.Second);
-            lastScoreSuit = suit;
+            if (suit != MovePlanner.SuitGroup.Unknown)
+            {
+                scoreStreak = suit == lastScoreSuit ? scoreStreak + 1 : 1;
+                lastScoreSuit = suit;
+            }
+            else
+            {
+                scoreStreak = 0;
+                lastScoreSuit = MovePlanner.SuitGroup.Unknown;
+            }
         }
         EvictRejectedNear(move.A, move.B, state.Board.TileWidth);
         Console.Error.WriteLine($"Move {applied}: {DescribeMove(move)}");
@@ -1051,17 +1061,19 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
 
     private PixelImage WaitForSettledBoard(PixelImage previous, Rectangle board, bool fastTimed = false)
     {
-        int maxAttempts = fastTimed ? 7 : 9;
-        int delayMs = fastTimed ? 40 : 60;
-        int threshold = fastTimed ? 8 : 5;
+        int maxAttempts = fastTimed ? 10 : 12;
+        int delayMs = fastTimed ? 45 : 65;
+        int threshold = fastTimed ? 4 : 3;
         int stableFrames = 0;
         for (int attempt = 0; attempt < maxAttempts; attempt++)
         {
             WaitMs(delayMs);
             using var shot = desktop.Capture(window);
             var current = new PixelImage(shot);
-            int changed = BoardGridDiff(previous, current, board);
-            bool stable = changed <= threshold && !UndoTray.Changed(previous, current, board);
+            int changed = BoardGridDiff(previous, current, board, out int strongChanged);
+            bool stable = changed <= threshold && strongChanged <= 1
+                && !UndoTray.Changed(previous, current, board)
+                && !TrayApproachChanged(previous, current, board);
             stableFrames = stable ? stableFrames + 1 : 0;
             previous = current;
             if (stableFrames >= 2) break;
@@ -1070,15 +1082,44 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
     }
 
     private static int BoardGridDiff(PixelImage a, PixelImage b, Rectangle board)
+        => BoardGridDiff(a, b, board, out _);
+
+    private static int BoardGridDiff(PixelImage a, PixelImage b, Rectangle board, out int strongChanged)
     {
         int changed = 0;
+        strongChanged = 0;
         for (int y = 1; y < 21; y++)
         for (int x = 1; x < 31; x++)
         {
             int px = board.X + board.Width * x / 31, py = board.Y + board.Height * y / 21;
-            if (a[px, py].Difference(b[px, py]) > 27) changed++;
+            int diff = a[px, py].Difference(b[px, py]);
+            if (diff > 27) changed++;
+            if (diff > 55) strongChanged++;
         }
         return changed;
+    }
+
+    internal static bool TrayApproachChanged(PixelImage a, PixelImage b, Rectangle board)
+    {
+        if (board.Width < 20 || board.Height < 20) return false;
+        int x0 = Math.Clamp(board.X + board.Width * 68 / 100, 0, Math.Min(a.Width, b.Width) - 1);
+        int x1 = Math.Clamp(board.Right - 4, x0, Math.Min(a.Width, b.Width) - 1);
+        int y0 = Math.Clamp(board.Y + board.Height * 58 / 100, 0, Math.Min(a.Height, b.Height) - 1);
+        int y1 = Math.Clamp(board.Bottom - 4, y0, Math.Min(a.Height, b.Height) - 1);
+        if (x1 <= x0 || y1 <= y0) return false;
+
+        int strong = 0;
+        for (int yi = 0; yi < 10; yi++)
+        {
+            int py = y0 + (y1 - y0) * yi / 9;
+            for (int xi = 0; xi < 14; xi++)
+            {
+                int px = x0 + (x1 - x0) * xi / 13;
+                if (a[px, py].Difference(b[px, py]) > 45 && ++strong >= 2)
+                    return true;
+            }
+        }
+        return false;
     }
 
     private Bitmap WaitForFrame(bool fast = false)
@@ -1208,8 +1249,16 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
             int? matchRemaining = hud.Mode == GameMode.MatchAttack && hud.Target.HasValue
                 ? Math.Max(1, hud.Target.Value - hud.Progress.GetValueOrDefault())
                 : null;
-            int maxStates = offlineResolves == 0 ? 150_000 : 60_000;
-            int maxMs = offlineResolves == 0 ? 600 : 180;
+            int? goldenRemaining = hud.Mode == GameMode.GoldenTiles && hud.Target.HasValue
+                ? Math.Max(1, hud.Target.Value - hud.Progress.GetValueOrDefault())
+                : null;
+            bool timedMode = Timed(hud.Mode);
+            int maxStates = timedMode
+                ? (offlineResolves == 0 ? 90_000 : 40_000)
+                : (offlineResolves == 0 ? 300_000 : 100_000);
+            int maxMs = timedMode
+                ? (offlineResolves == 0 ? 350 : 120)
+                : (offlineResolves == 0 ? 1500 : 350);
             activeOfflinePlan = OfflineDealSolver.Solve(
                 deadEndMemory.BoardModel,
                 boardTracker.BuildRemovedMask(),
@@ -1219,7 +1268,10 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                 matchRemaining,
                 token,
                 maxStates,
-                maxMs);
+                maxMs,
+                goldenRemaining,
+                hud.Mode == GameMode.ScoreAttack ? lastScoreSuit : MovePlanner.SuitGroup.Unknown,
+                hud.Mode == GameMode.ScoreAttack ? scoreStreak : 0);
             offlineResolves++;
             offlinePlanStep = 0;
             modelDirty = false;

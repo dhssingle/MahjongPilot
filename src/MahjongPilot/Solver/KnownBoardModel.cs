@@ -25,11 +25,12 @@ internal sealed class KnownTile
 
 internal sealed class KnownBoardModel
 {
-    internal sealed record Snapshot(KnownTile[] Tiles, int[][] ConfirmedPairs, int DeadEndCount);
+    internal sealed record Snapshot(KnownTile[] Tiles, int[][] ConfirmedPairs, int DeadEndCount, double ReferenceTileWidthRatio = 0);
 
     public List<KnownTile> Tiles { get; } = [];
     public List<int[]> ConfirmedPairs { get; } = [];
     public int DeadEndCount { get; set; }
+    public double ReferenceTileWidthRatio { get; set; }
     public bool HasTiles => Tiles.Count > 0;
 
     public void Reset()
@@ -37,6 +38,7 @@ internal sealed class KnownBoardModel
         Tiles.Clear();
         ConfirmedPairs.Clear();
         DeadEndCount = 0;
+        ReferenceTileWidthRatio = 0;
     }
 
     public Snapshot ToSnapshot()
@@ -62,13 +64,15 @@ internal sealed class KnownBoardModel
         }).ToArray();
 
         var pairCopies = ConfirmedPairs.Select(p => (int[])[p[0], p[1]]).ToArray();
-        return new Snapshot(tileCopies, pairCopies, DeadEndCount);
+        return new Snapshot(tileCopies, pairCopies, DeadEndCount, ReferenceTileWidthRatio);
     }
 
     public void MergeSnapshot(Snapshot? snapshot)
     {
         if (snapshot is null) return;
         DeadEndCount = Math.Max(DeadEndCount, snapshot.DeadEndCount);
+        if (snapshot.ReferenceTileWidthRatio > 0 && ReferenceTileWidthRatio <= 0)
+            ReferenceTileWidthRatio = snapshot.ReferenceTileWidthRatio;
 
         if (snapshot.Tiles is null || snapshot.Tiles.Length == 0) return;
 
@@ -114,6 +118,8 @@ internal sealed class KnownBoardModel
             var oldDeadEnd = Tiles.Where(t => t.WasDeadEndTile).Select(t => (t.NormX, t.NormY, t.Kind, t.Name)).ToList();
             Tiles.Clear();
             ConfirmedPairs.Clear();
+            if (snapshot.ReferenceTileWidthRatio > 0)
+                ReferenceTileWidthRatio = snapshot.ReferenceTileWidthRatio;
             foreach (KnownTile t in snapshot.Tiles)
             {
                 Tiles.Add(new KnownTile
@@ -203,6 +209,23 @@ internal sealed class KnownBoardModel
         public Dictionary<int, Face> LastMatchedFaces { get; } = [];
         public int[]? LastRemovedPair { get; private set; }
         public bool Initialized { get; private set; }
+        private int baselineTileWidth;
+        private readonly List<(double Nx, double Ny, FaceKind Kind, string? Name)> pendingNewTiles = [];
+
+        private int EffectiveTileWidth(int liveTileWidth, Rectangle boardArea)
+        {
+            if (liveTileWidth <= 0) return liveTileWidth;
+            if (baselineTileWidth > 0)
+                return Math.Abs(liveTileWidth - baselineTileWidth) <= baselineTileWidth * 0.14
+                    ? baselineTileWidth : liveTileWidth;
+            if (Model.ReferenceTileWidthRatio > 0 && boardArea.Width > 0)
+            {
+                int expected = (int)Math.Round(boardArea.Width * Model.ReferenceTileWidthRatio);
+                if (expected > 0 && Math.Abs(liveTileWidth - expected) <= expected * 0.14)
+                    return expected;
+            }
+            return liveTileWidth;
+        }
 
         public bool ObserveBoard(BoardView board, Rectangle boardArea, GameMode mode)
         {
@@ -215,6 +238,7 @@ internal sealed class KnownBoardModel
             if (!Initialized)
             {
                 Initialized = true;
+                int checkWidth = EffectiveTileWidth(board.TileWidth, boardArea);
                 if (Model.Tiles.Count > 0 && board.Faces.Length >= 8)
                 {
                     var initialTiles = Model.Tiles.Where(t => t.SeenInitially).ToList();
@@ -223,7 +247,7 @@ internal sealed class KnownBoardModel
                         int matched = 0;
                         foreach (Face face in board.Faces)
                         {
-                            var (nx, ny) = DeadEndMemory.Normalize(face.Center, boardArea, board.TileWidth);
+                            var (nx, ny) = DeadEndMemory.Normalize(face.Center, boardArea, checkWidth);
                             bool hit = initialTiles.Any(t =>
                                 t.Kind == face.Kind
                                 && Math.Abs(t.NormX - nx) <= 0.55
@@ -242,6 +266,21 @@ internal sealed class KnownBoardModel
                 }
             }
 
+            if (baselineTileWidth == 0)
+            {
+                if (Model.ReferenceTileWidthRatio > 0 && boardArea.Width > 0)
+                {
+                    baselineTileWidth = EffectiveTileWidth(board.TileWidth, boardArea);
+                }
+                else
+                {
+                    baselineTileWidth = board.TileWidth;
+                    if (boardArea.Width > 0)
+                        Model.ReferenceTileWidthRatio = board.TileWidth / (double)boardArea.Width;
+                }
+            }
+
+            int effectiveWidth = EffectiveTileWidth(board.TileWidth, boardArea);
             LastMatchedFaces.Clear();
             var claimedOnFrame = new HashSet<int>();
             var orderedFaces = board.Faces
@@ -250,10 +289,11 @@ internal sealed class KnownBoardModel
                 .ToArray();
 
             var frameMatches = new List<(int Id, Face Face, double Nx, double Ny)>(orderedFaces.Length);
+            var nextPendingNewTiles = new List<(double Nx, double Ny, FaceKind Kind, string? Name)>();
 
             foreach (Face face in orderedFaces)
             {
-                var (nx, ny) = DeadEndMemory.Normalize(face.Center, boardArea, board.TileWidth);
+                var (nx, ny) = DeadEndMemory.Normalize(face.Center, boardArea, effectiveWidth);
                 KnownTile? matched = FindBestActiveTile(nx, ny, face, claimedOnFrame);
 
                 if (matched is not null)
@@ -265,6 +305,19 @@ internal sealed class KnownBoardModel
                 else
                 {
                     if (Model.Tiles.Count >= 192) continue;
+                    bool immediate = RemovedIds.Count == 0 || HasCausalCover(nx, ny, face, frameMatches);
+                    if (!immediate)
+                    {
+                        bool confirmedStationary = pendingNewTiles.Any(p =>
+                            p.Kind == face.Kind
+                            && Math.Abs(p.Nx - nx) <= 0.30
+                            && Math.Abs(p.Ny - ny) <= 0.30);
+                        if (!confirmedStationary)
+                        {
+                            nextPendingNewTiles.Add((nx, ny, face.Kind, face.Name));
+                            continue;
+                        }
+                    }
                     var created = CreateTile(face, nx, ny, frameMatches);
                     Model.Tiles.Add(created);
                     claimedOnFrame.Add(created.Id);
@@ -272,6 +325,9 @@ internal sealed class KnownBoardModel
                     modelChanged = true;
                 }
             }
+
+            pendingNewTiles.Clear();
+            pendingNewTiles.AddRange(nextPendingNewTiles);
 
             foreach (var (id, face, _, _) in frameMatches)
             {
@@ -392,6 +448,25 @@ internal sealed class KnownBoardModel
                 tile.Pattern = [.. face.Pattern];
             }
             return changed;
+        }
+
+        private bool HasCausalCover(double nx, double ny, Face face,
+            List<(int Id, Face Face, double Nx, double Ny)> frameMatches)
+        {
+            foreach (int removedId in RemovedIds)
+            {
+                if (removedId < 0 || removedId >= Model.Tiles.Count) continue;
+                KnownTile upper = Model.Tiles[removedId];
+                if (Math.Abs(upper.NormX - nx) < 0.78 && Math.Abs(upper.NormY - ny) < 0.78)
+                    return true;
+            }
+            foreach (var (_, uFace, uNx, uNy) in frameMatches)
+            {
+                if (Math.Abs(uNx - nx) < 0.78 && Math.Abs(uNy - ny) < 0.78
+                    && ((uFace.Available && !face.Available) || uFace.Shape > face.Shape + 8))
+                    return true;
+            }
+            return false;
         }
 
         private KnownTile CreateTile(Face face, double nx, double ny,
@@ -537,7 +612,8 @@ internal sealed class KnownBoardModel
                     return id;
             }
             if (tileWidth <= 0) return -1;
-            var (nx, ny) = DeadEndMemory.Normalize(face.Center, boardArea, tileWidth);
+            int effectiveWidth = EffectiveTileWidth(tileWidth, boardArea);
+            var (nx, ny) = DeadEndMemory.Normalize(face.Center, boardArea, effectiveWidth);
             int bestId = -1;
             double bestDistSq = double.PositiveInfinity;
             for (int i = 0; i < Model.Tiles.Count; i++)

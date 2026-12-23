@@ -86,7 +86,10 @@ internal static class OfflineDealSolver
         int? matchAttackRemainingPairs = null,
         CancellationToken token = default,
         int maxStates = 150_000,
-        int maxMs = 600)
+        int maxMs = 600,
+        int? goldenRemainingPairs = null,
+        MovePlanner.SuitGroup initialScoreSuit = MovePlanner.SuitGroup.Unknown,
+        int initialScoreStreak = 0)
     {
         int n = Math.Min(192, model.Tiles.Count);
         if (n < 2) return null;
@@ -223,8 +226,13 @@ internal static class OfflineDealSolver
             {
                 if (model.Tiles[i].Kind == FaceKind.Gold) mustClearMask = mustClearMask.With(i);
             });
-            mustClearTargetCount = mustClearMask.PopCount();
-            for (int g = 0; g < groupCount; g++) groupCanClearAllMustClear[g] = true;
+            int goldAlive = mustClearMask.PopCount();
+            int evenGoldAlive = goldAlive & ~1;
+            mustClearTargetCount = goldenRemainingPairs is > 0
+                ? Math.Min(evenGoldAlive, goldenRemainingPairs.Value * 2)
+                : evenGoldAlive;
+            bool exactGoldTarget = goldAlive <= mustClearTargetCount;
+            for (int g = 0; g < groupCount; g++) groupCanClearAllMustClear[g] = exactGoldTarget;
         }
         else if (mode == GameMode.LightningTiles)
         {
@@ -254,32 +262,59 @@ internal static class OfflineDealSolver
             });
         }
 
-        // Precompute transitive blockers of mustClearMask for move ordering.
-        Mask192 mustClearBlockers = Mask192.Empty;
+        // Precompute transitive blockers of mustClearMask up to 6 hops with distance tiers for move ordering.
+        var blockerHop = new byte[n];
         if (!mustClearMask.IsEmpty)
         {
+            Mask192 seenBlockers = mustClearMask;
             Mask192 frontier = mustClearMask;
-            for (int hop = 0; hop < 4 && !frontier.IsEmpty; hop++)
+            for (byte hop = 1; hop <= 6 && !frontier.IsEmpty; hop++)
             {
                 Mask192 next = Mask192.Empty;
                 ForEachBit(frontier, t =>
                 {
                     next = next.Or(coverMask[t]).Or(leftMask[t]).Or(rightMask[t]);
                 });
-                next = next.AndNot(mustClearBlockers).AndNot(mustClearMask);
-                mustClearBlockers = mustClearBlockers.Or(next);
+                next = next.AndNot(seenBlockers);
+                ForEachBit(next, b => blockerHop[b] = hop);
+                seenBlockers = seenBlockers.Or(next);
                 frontier = next;
             }
         }
 
+        // Precompute suit groups for ScoreAttack combo-streak optimization.
+        bool isScoreAttack = mode == GameMode.ScoreAttack;
+        var tileSuit = isScoreAttack ? new MovePlanner.SuitGroup[n] : [];
+        var suitZobrist = isScoreAttack ? new ulong[8] : [];
+        var freeSuitPairs = isScoreAttack ? new int[8] : [];
+        if (isScoreAttack)
+        {
+            for (int i = 0; i < n; i++)
+            {
+                KnownTile t = model.Tiles[i];
+                MovePlanner.SuitGroup s = t.Kind is FaceKind.Amber or FaceKind.Green
+                    || (t.Kind == FaceKind.Regular && t.NameScore >= .55f && !string.IsNullOrEmpty(t.Name))
+                    ? MovePlanner.ClassifySuitByName(t.Name, t.Kind)
+                    : MovePlanner.SuitGroup.Unknown;
+                if (s == MovePlanner.SuitGroup.Unknown && t.Kind == FaceKind.Regular && t.Pattern.Length >= 22 * 28 * 3)
+                    s = MovePlanner.ClassifySuitFromPattern(t.Pattern);
+                tileSuit[i] = s;
+            }
+            for (int s = 0; s < 8; s++)
+                suitZobrist[s] = GamePlayer.Mix64((ulong)(s + 1) * 0xBF58476D1CE4E5B9UL);
+        }
+
         var sw = Stopwatch.StartNew();
-        var visited = new HashSet<ulong>();
+        var visited = isScoreAttack ? null : new HashSet<ulong>();
+        var bestScoreAtState = isScoreAttack ? new Dictionary<ulong, int>() : null;
         var currentPath = new List<(int FirstId, int SecondId)>(aliveTotal / 2 + 1);
         (int FirstId, int SecondId)[] bestSteps = [];
         bool bestFullClear = false;
         bool bestUnlockedAll = false;
         int bestClearedMustClear = -1;
         int bestClearedTotal = -1;
+        int bestScoreEval = int.MinValue;
+        int bestChainScore = -1;
         int statesExplored = 0;
         bool stopSearch = false;
 
@@ -289,11 +324,20 @@ internal static class OfflineDealSolver
         ulong startHash = 0;
         ForEachBit(initialRemoved, i => startHash ^= zobrist[i]);
 
-        void Dfs(Mask192 removed, ulong hash, int depth)
+        void Dfs(Mask192 removed, ulong hash, int depth, MovePlanner.SuitGroup curSuit, int curStreak, int chainScore)
         {
             if (stopSearch || statesExplored >= maxStates || sw.ElapsedMilliseconds >= maxMs) return;
             if ((statesExplored & 255) == 0 && token.IsCancellationRequested) { stopSearch = true; return; }
-            if (!visited.Add(hash)) return;
+            if (isScoreAttack)
+            {
+                ulong stateKey = hash ^ suitZobrist[(int)curSuit];
+                if (bestScoreAtState!.TryGetValue(stateKey, out int prevScore) && prevScore >= chainScore) return;
+                bestScoreAtState[stateKey] = chainScore;
+            }
+            else if (!visited!.Add(hash))
+            {
+                return;
+            }
             statesExplored++;
 
             int clearedTotal = depth * 2;
@@ -305,19 +349,38 @@ internal static class OfflineDealSolver
             };
             bool unlockedAll = mustClearTargetCount > 0 && clearedMustClear >= mustClearTargetCount;
 
-            if (depth > 0 && IsBetter(fullClear, unlockedAll, clearedMustClear, clearedTotal,
-                bestFullClear, bestUnlockedAll, bestClearedMustClear, bestClearedTotal))
+            if (depth > 0)
             {
-                bestFullClear = fullClear;
-                bestUnlockedAll = unlockedAll;
-                bestClearedMustClear = clearedMustClear;
-                bestClearedTotal = clearedTotal;
-                bestSteps = currentPath.ToArray();
+                bool better;
+                int scoreEval = 0;
+                if (isScoreAttack)
+                {
+                    scoreEval = chainScore + clearedTotal * 40 + (unlockedAll ? 1200 : clearedMustClear * 120);
+                    better = scoreEval > bestScoreEval
+                        || (scoreEval == bestScoreEval && chainScore > bestChainScore)
+                        || (scoreEval == bestScoreEval && chainScore == bestChainScore && clearedTotal > bestClearedTotal);
+                }
+                else
+                {
+                    better = IsBetter(fullClear, unlockedAll, clearedMustClear, clearedTotal,
+                        bestFullClear, bestUnlockedAll, bestClearedMustClear, bestClearedTotal);
+                }
+                if (better)
+                {
+                    bestFullClear = fullClear;
+                    bestUnlockedAll = unlockedAll;
+                    bestClearedMustClear = clearedMustClear;
+                    bestClearedTotal = clearedTotal;
+                    bestScoreEval = scoreEval;
+                    bestChainScore = chainScore;
+                    bestSteps = currentPath.ToArray();
+                }
             }
 
             if (fullClear)
             {
-                stopSearch = true;
+                if (!isScoreAttack)
+                    stopSearch = true;
                 return;
             }
             if (mode is GameMode.GoldenTiles or GameMode.LightningTiles && unlockedAll)
@@ -325,7 +388,7 @@ internal static class OfflineDealSolver
                 stopSearch = true;
                 return;
             }
-            if (!canFullClear && unlockedAll && clearedTotal >= maxClearableTotal)
+            if (!isScoreAttack && !canFullClear && unlockedAll && clearedTotal >= maxClearableTotal)
             {
                 stopSearch = true;
                 return;
@@ -336,20 +399,35 @@ internal static class OfflineDealSolver
             if (HasFatalDeadlock(removed)) return;
 
             // Generate all legal free moves at this state.
-            var moves = GenerateAllLegalMoves(removed, depth);
+            var moves = GenerateAllLegalMoves(removed, depth, curSuit);
             if (moves.Count == 0) return;
 
             for (int mi = 0; mi < moves.Count; mi++)
             {
                 var (a, b, _) = moves[mi];
                 currentPath.Add((a, b));
-                Dfs(removed.With(a).With(b), hash ^ zobrist[a] ^ zobrist[b], depth + 1);
+                if (isScoreAttack)
+                {
+                    MovePlanner.SuitGroup moveSuit = tileSuit[a] != MovePlanner.SuitGroup.Unknown ? tileSuit[a] : tileSuit[b];
+                    int nextStreak = moveSuit != MovePlanner.SuitGroup.Unknown
+                        ? (moveSuit == curSuit ? curStreak + 1 : 1)
+                        : 0;
+                    int stepPts = moveSuit == MovePlanner.SuitGroup.Unknown
+                        ? 80
+                        : 100 + Math.Min(nextStreak - 1, 7) * 150;
+                    MovePlanner.SuitGroup nextSuit = moveSuit != MovePlanner.SuitGroup.Unknown ? moveSuit : curSuit;
+                    Dfs(removed.With(a).With(b), hash ^ zobrist[a] ^ zobrist[b], depth + 1, nextSuit, nextStreak, chainScore + stepPts);
+                }
+                else
+                {
+                    Dfs(removed.With(a).With(b), hash ^ zobrist[a] ^ zobrist[b], depth + 1, curSuit, curStreak, chainScore);
+                }
                 currentPath.RemoveAt(currentPath.Count - 1);
                 if (stopSearch || statesExplored >= maxStates || sw.ElapsedMilliseconds >= maxMs) return;
             }
         }
 
-        Dfs(initialRemoved, startHash, 0);
+        Dfs(initialRemoved, startHash, 0, initialScoreSuit, initialScoreStreak, 0);
 
         if (bestSteps.Length == 0) return null;
         return new OfflinePlan(bestSteps, bestFullClear, bestUnlockedAll,
@@ -389,7 +467,31 @@ internal static class OfflineDealSolver
                 if (dead) return true;
             }
 
-            if (!mustClearMask.IsEmpty)
+            if (mode == GameMode.GoldenTiles && !mustClearMask.IsEmpty)
+            {
+                int alreadyClearedGold = mustClearMask.And(removed).PopCount();
+                int neededGold = mustClearTargetCount - alreadyClearedGold;
+                if (neededGold > 0)
+                {
+                    Mask192 aliveGold = mustClearMask.And(alive);
+                    int pairableGold = 0;
+                    ForEachBit(aliveGold, t =>
+                    {
+                        Mask192 mates = matchMask[t].And(alive);
+                        int mateCount = mates.PopCount();
+                        if (mateCount == 0) return;
+                        if (mateCount == 1)
+                        {
+                            int partner = mates.FirstSetBit();
+                            if (coverMask[t].IsSet(partner) || coverMask[partner].IsSet(t))
+                                return;
+                        }
+                        pairableGold++;
+                    });
+                    if (pairableGold < neededGold) return true;
+                }
+            }
+            else if (!mustClearMask.IsEmpty)
             {
                 Mask192 aliveMust = mustClearMask.And(alive);
                 bool dead = false;
@@ -450,25 +552,54 @@ internal static class OfflineDealSolver
             return new Mask192(f0, f1, f2);
         }
 
-        List<(int A, int B, int Score)> GenerateAllLegalMoves(Mask192 removed, int depth)
+        List<(int A, int B, int Score)> GenerateAllLegalMoves(Mask192 removed, int depth, MovePlanner.SuitGroup curSuit)
         {
             var moves = new List<(int A, int B, int Score)>();
             Mask192 alive = allMask.AndNot(removed);
             Mask192 free = ComputeFreeMask(removed);
             Mask192 aliveMust = mustClearMask.And(alive);
+            if (isScoreAttack) Array.Clear(freeSuitPairs);
 
             if (depth == 0 && allowedRootPairs is not null)
             {
+                if (isScoreAttack)
+                {
+                    foreach (var (a, b) in allowedRootPairs)
+                    {
+                        if ((uint)a >= (uint)n || (uint)b >= (uint)n || a == b) continue;
+                        if (removed.IsSet(a) || removed.IsSet(b)) continue;
+                        if (blockedRootPairs is not null && blockedRootPairs.Contains((a, b))) continue;
+                        MovePlanner.SuitGroup s = tileSuit[a] != MovePlanner.SuitGroup.Unknown ? tileSuit[a] : tileSuit[b];
+                        if (s != MovePlanner.SuitGroup.Unknown) freeSuitPairs[(int)s]++;
+                    }
+                }
                 foreach (var (a, b) in allowedRootPairs)
                 {
                     if ((uint)a >= (uint)n || (uint)b >= (uint)n || a == b) continue;
                     if (removed.IsSet(a) || removed.IsSet(b)) continue;
                     if (blockedRootPairs is not null && blockedRootPairs.Contains((a, b))) continue;
-                    int score = ScoreMove(a, b, removed, alive, aliveMust);
+                    int score = ScoreMove(a, b, removed, alive, aliveMust, curSuit, freeSuitPairs);
                     moves.Add((a, b, score));
                 }
                 moves.Sort(static (x, y) => y.Score.CompareTo(x.Score));
                 return moves;
+            }
+
+            if (isScoreAttack)
+            {
+                ForEachBit(free, i =>
+                {
+                    Mask192 freeMates = free.And(matchMask[i]);
+                    if (freeMates.IsEmpty) return;
+                    ForEachBit(freeMates, j =>
+                    {
+                        if (j <= i) return;
+                        if (depth == 0 && blockedRootPairs is not null && blockedRootPairs.Contains((i, j)))
+                            return;
+                        MovePlanner.SuitGroup s = tileSuit[i] != MovePlanner.SuitGroup.Unknown ? tileSuit[i] : tileSuit[j];
+                        if (s != MovePlanner.SuitGroup.Unknown) freeSuitPairs[(int)s]++;
+                    });
+                });
             }
 
             ForEachBit(free, i =>
@@ -480,7 +611,7 @@ internal static class OfflineDealSolver
                     if (j <= i) return;
                     if (depth == 0 && blockedRootPairs is not null && blockedRootPairs.Contains((i, j)))
                         return;
-                    int score = ScoreMove(i, j, removed, alive, aliveMust);
+                    int score = ScoreMove(i, j, removed, alive, aliveMust, curSuit, freeSuitPairs);
                     moves.Add((i, j, score));
                 });
             });
@@ -489,13 +620,24 @@ internal static class OfflineDealSolver
             return moves;
         }
 
-        int ScoreMove(int a, int b, Mask192 removed, Mask192 alive, Mask192 aliveMust)
+        int ScoreMove(int a, int b, Mask192 removed, Mask192 alive, Mask192 aliveMust,
+            MovePlanner.SuitGroup curSuit, int[] freeSuitPairs)
         {
             int score = 0;
             bool aMust = mustClearMask.IsSet(a), bMust = mustClearMask.IsSet(b);
             if (aMust || bMust) score += 2000;
-            if (mustClearBlockers.IsSet(a)) score += 800;
-            if (mustClearBlockers.IsSet(b)) score += 800;
+            score += BlockerHopBonus(blockerHop[a]) + BlockerHopBonus(blockerHop[b]);
+
+            MovePlanner.SuitGroup moveSuit = MovePlanner.SuitGroup.Unknown;
+            if (isScoreAttack)
+            {
+                moveSuit = tileSuit[a] != MovePlanner.SuitGroup.Unknown ? tileSuit[a] : tileSuit[b];
+                if (moveSuit != MovePlanner.SuitGroup.Unknown)
+                {
+                    if (moveSuit == curSuit) score += 1400;
+                    else score += Math.Min(6, freeSuitPairs[(int)moveSuit]) * 200;
+                }
+            }
 
             Mask192 matesA = matchMask[a].And(alive);
             if (matesA.PopCount() == 1) score += 300;
@@ -515,11 +657,27 @@ internal static class OfflineDealSolver
                 bool wasFree = coverMask[t].IsSubsetOf(removed) && (leftMask[t].IsSubsetOf(removed) || rightMask[t].IsSubsetOf(removed));
                 if (wasFree) return;
                 bool nowFree = coverMask[t].IsSubsetOf(nextRemoved) && (leftMask[t].IsSubsetOf(nextRemoved) || rightMask[t].IsSubsetOf(nextRemoved));
-                if (nowFree) score += mustClearMask.IsSet(t) ? 500 : 120;
+                if (nowFree)
+                {
+                    score += mustClearMask.IsSet(t) ? 500 : 120;
+                    if (isScoreAttack && moveSuit != MovePlanner.SuitGroup.Unknown && tileSuit[t] == moveSuit)
+                        score += 140;
+                }
             });
 
             return score;
         }
+
+        static int BlockerHopBonus(byte hop) => hop switch
+        {
+            1 => 950,
+            2 => 700,
+            3 => 500,
+            4 => 320,
+            5 => 200,
+            6 => 120,
+            _ => 0
+        };
     }
 
     private static bool TilesCompatible(KnownTile a, KnownTile b, GameMode mode)
