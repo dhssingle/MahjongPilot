@@ -113,7 +113,8 @@ internal static class FacePalette
                     result.Add(new Candidate(s, FaceKind.Regular, true, 75));
             }
             byte[]? solidComponents = BuildOccupancyMask(area, result, 190);
-            FindBrightWilds(image, area, theme, nominal, expectedHeight, solidComponents, result, allowGold, token);
+            byte[]? wildBlockers = BuildOccupancyMask(area, result, 75);
+            FindBrightWilds(image, area, theme, nominal, expectedHeight, wildBlockers, result, allowGold, token);
             RecoverFrames(sum, area, nominal, result, solidComponents, token, recovery);
         }
         return result;
@@ -180,8 +181,18 @@ internal static class FacePalette
                     var face = new Rectangle(area.X + left, area.Y + top, w, h);
                     if (!HasWildFrame(image, face, theme, wildKind)) continue;
                     if (!BoardReader.HasWildTileEdges(image, face)) continue;
-                    if (allowGold && wildKind == FaceKind.Amber && BoardReader.LooksLikeGoldFace(image, face))
-                        continue;
+                    if (allowGold && wildKind == FaceKind.Amber)
+                    {
+                        bool looksGold = BoardReader.LooksLikeGoldFace(image, face);
+                        if (!looksGold && face.Height < expectedHeight - 3)
+                        {
+                            int fullH = (int)Math.Round(expectedHeight);
+                            int expTop = Math.Max(area.Top, face.Bottom - fullH);
+                            var expanded = new Rectangle(face.X, expTop, face.Width, Math.Min(fullH, area.Bottom - expTop));
+                            looksGold = expanded.Height >= minH && BoardReader.LooksLikeGoldFace(image, expanded);
+                        }
+                        if (looksGold) continue;
+                    }
                     result.Add(new Candidate(face, wildKind, true, 188));
 
                     void Push(int index)

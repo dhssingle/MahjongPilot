@@ -96,7 +96,10 @@ internal sealed class BoardReader
             Rectangle bounds = candidate.Bounds;
             bool shrunkenRegular = hasPaletteScale && candidate.Kind == FaceKind.Regular && candidate.Available
                 && candidate.Shape <= 95 && bounds.Width >= (int)Math.Floor(width * .62) && bounds.Width < width - widthTolerance;
-            if (!shrunkenRegular && Math.Abs(bounds.Width - width) > widthTolerance) continue;
+            bool shrunkenWild = hasPaletteScale && candidate.Kind is FaceKind.Amber or FaceKind.Green
+                && candidate.Available && candidate.Shape >= 185
+                && bounds.Width >= (int)Math.Floor(width * .70) && bounds.Width < width - widthTolerance;
+            if (!shrunkenRegular && !shrunkenWild && Math.Abs(bounds.Width - width) > widthTolerance) continue;
             if (InControlArea(bounds, boardArea) || SitsOnUndoTray(image, bounds, boardArea)) continue;
 
             int replaceIndex = -1;
@@ -223,10 +226,13 @@ internal sealed class BoardReader
             for (int i = 0; i < faces.Count; i++)
             {
                 Face face = faces[i];
-                if (face is not { Available: true, Kind: FaceKind.Regular, Name: null, Shape: < 190 }) continue;
+                if (face is not { Available: true, Kind: FaceKind.Regular, Shape: < 190 }) continue;
+                if (face.Name is not null
+                    && !OverlapsSameColumnBelow(face, faces, width, nominalHeight))
+                    continue;
                 if (RefineRegularBounds(image, face.Bounds, width, nominalHeight, faces, face) is not { } frame
                     || (Math.Abs(frame.X - face.Bounds.X) < 3 && Math.Abs(frame.Y - face.Bounds.Y) < 3)) continue;
-                faces[i] = face with { Bounds = frame, Pattern = ReadPattern(image, frame, style) };
+                faces[i] = face with { Bounds = frame, Pattern = ReadPattern(image, frame, style), Name = null, NameScore = 0 };
                 realigned = true;
             }
             if (realigned)
@@ -248,6 +254,20 @@ internal sealed class BoardReader
             if (realigned || recoveredFlowers || recoveredResidual) TileReader.Assign(image, faces, theme, style);
         }
         return new BoardView(theme, faces.OrderBy(f => f.Bounds.Y).ThenBy(f => f.Bounds.X).ToArray(), width);
+    }
+
+    private static bool OverlapsSameColumnBelow(Face face, List<Face> faces, int width, int nominalHeight)
+    {
+        for (int i = 0; i < faces.Count; i++)
+        {
+            Face other = faces[i];
+            if (ReferenceEquals(other, face)) continue;
+            if (Math.Abs(other.Center.X - face.Center.X) <= width / 3
+                && other.Bounds.Top > face.Bounds.Top + nominalHeight / 2
+                && other.Bounds.Top < face.Bounds.Bottom - 5)
+                return true;
+        }
+        return false;
     }
 
     private static bool RecoverBrightFlowers(PixelImage image, List<Face> faces)
@@ -1330,15 +1350,18 @@ internal sealed class BoardReader
         Rgb c3 = At(image, bounds, .84, .85);
         Rgb c4 = At(image, bounds, .56, .09);
         int upperGoldCount = (IsGoldRim(c0) ? 1 : 0) + (IsGoldRim(c1) ? 1 : 0) + (IsGoldRim(c4) ? 1 : 0);
-        if (upperGoldCount < 2
-            || c0.Red - c0.Green > 55 || c1.Red - c1.Green > 55 || c2.Red - c2.Green > 55
-            || c3.Red - c3.Green > 55 || c4.Red - c4.Green > 55)
-            return false;
+        int goldRimCount = upperGoldCount + (IsGoldRim(c2) ? 1 : 0) + (IsGoldRim(c3) ? 1 : 0);
         int brightGold = (IsGoldRim(c0) && c0.Red >= 220 && c0.Green >= 178 ? 1 : 0)
             + (IsGoldRim(c1) && c1.Red >= 220 && c1.Green >= 178 ? 1 : 0)
             + (IsGoldRim(c2) && c2.Red >= 220 && c2.Green >= 178 ? 1 : 0)
             + (IsGoldRim(c3) && c3.Red >= 220 && c3.Green >= 178 ? 1 : 0)
             + (IsGoldRim(c4) && c4.Red >= 220 && c4.Green >= 178 ? 1 : 0);
+        if (goldRimCount >= 4 && brightGold >= 3)
+            return true;
+        if (upperGoldCount < 2
+            || c0.Red - c0.Green > 55 || c1.Red - c1.Green > 55 || c2.Red - c2.Green > 55
+            || c3.Red - c3.Green > 55 || c4.Red - c4.Green > 55)
+            return false;
         return brightGold >= 2;
     }
 

@@ -65,9 +65,10 @@ internal static class TileReader
 
         for (int i = 0; i < faces.Count; i++)
         {
-            if (named[i].Name is null) continue;
             Face face = faces[i];
+            if (face.Kind is FaceKind.Gold or FaceKind.Lightning or FaceKind.Dark) continue;
             string? name = named[i].Name;
+            float score = named[i].Score;
             Coverage? lazyCover = null;
             if (theme == Theme.Tranquility && style != TileStyle.Large
                 && name is not null && !name.EndsWith('萬'))
@@ -78,11 +79,33 @@ internal static class TileReader
                     bool excludeOneWan = face.Available && HasTallWanRank(image, face.Bounds, lazyCover.Value);
                     var wanCandidates = CoarseWan(image, lazyCover.Value, templates);
                     var verifiedWan = VerifyWan(image, lazyCover.Value, templates, wanCandidates, excludeOneWan);
-                    if (verifiedWan.Name is not null) name = verifiedWan.Name;
+                    if (verifiedWan.Name is not null)
+                    {
+                        name = verifiedWan.Name;
+                        score = verifiedWan.Score;
+                    }
                 }
             }
             if (theme == Theme.Tranquility && style != TileStyle.Large && face.Available)
             {
+                if (face.Kind == FaceKind.Regular)
+                {
+                    bool isWanCandidate = name is not null && name.EndsWith('萬');
+                    if (!isWanCandidate && name is null)
+                    {
+                        lazyCover ??= boardCover.ForFace(face, i);
+                        isWanCandidate = LooksLikeWanInk(image, face.Bounds, lazyCover.Value);
+                    }
+                    if (isWanCandidate && (name is null || name is "一萬" or "二萬" or "三萬"))
+                    {
+                        lazyCover ??= boardCover.ForFace(face, i);
+                        if (ClassifySimpleWan(image, face.Bounds, lazyCover.Value) is { } simpleWan)
+                        {
+                            name = simpleWan;
+                            score = Math.Max(score, 0.78f);
+                        }
+                    }
+                }
                 if (name == "六条")
                 {
                     lazyCover ??= boardCover.ForFace(face, i);
@@ -94,7 +117,7 @@ internal static class TileReader
                     if (HasTallWanRank(image, face.Bounds, lazyCover.Value)) name = null;
                 }
             }
-            if (name is not null) faces[i] = face with { Name = name, NameScore = named[i].Score };
+            if (name is not null) faces[i] = face with { Name = name, NameScore = score };
         }
     }
 
@@ -433,6 +456,114 @@ internal static class TileReader
         return true;
     }
 
+    // Structural horizontal blue-ink bar classifier for Tranquility standard 一萬 / 二萬 / 三萬.
+    internal static string? ClassifySimpleWan(PixelImage image, Rectangle face)
+        => ClassifySimpleWan(image, face, Coverage.None);
+
+    private static string? ClassifySimpleWan(PixelImage image, Rectangle face, Coverage cover)
+    {
+        if (face.Width < 20 || face.Height < 26) return null;
+        int x0 = Math.Max(0, face.Left + face.Width * 14 / 100);
+        int x1 = Math.Min(image.Width, face.Right - face.Width * 14 / 100);
+        int y0 = Math.Max(0, face.Top + face.Height * 6 / 100);
+        int y1 = Math.Min(image.Height, face.Top + face.Height * 50 / 100);
+        if (x1 - x0 < 10 || y1 - y0 < 8) return null;
+
+        bool masked = cover.Masked;
+        int rows = y1 - y0;
+        Span<int> rowCounts = rows <= 128 ? stackalloc int[rows] : new int[rows];
+        int topMaskTotal = 0, topMaskHit = 0;
+        int topMarginLumaSum = 0, topMarginCount = 0;
+        int topCheckEnd = Math.Min(y1, face.Top + face.Height * 32 / 100);
+        int marginStart = Math.Max(0, face.Top + face.Height * 4 / 100);
+        int marginEnd = Math.Min(image.Height, face.Top + face.Height * 14 / 100);
+
+        for (int y = marginStart; y < marginEnd; y++)
+        for (int x = x0; x < x1; x += 2)
+        {
+            if (masked && cover.Contains(x, y)) continue;
+            Rgb p = image[x, y];
+            if (p.Red < 125 && p.Blue - p.Red >= 15 && p.Blue - p.Green >= 8) continue;
+            topMarginLumaSum += p.Lightness;
+            topMarginCount++;
+        }
+
+        for (int y = y0; y < y1; y++)
+        {
+            int count = 0;
+            for (int x = x0; x < x1; x++)
+            {
+                if (y < topCheckEnd) topMaskTotal++;
+                if (masked && cover.Contains(x, y))
+                {
+                    if (y < topCheckEnd) topMaskHit++;
+                    continue;
+                }
+                Rgb p = image[x, y];
+                if (p.Red < 125 && p.Blue - p.Red >= 15 && p.Blue - p.Green >= 8) count++;
+            }
+            rowCounts[y - y0] = count;
+        }
+
+        bool topOccluded = (topMaskTotal > 0 && topMaskHit * 5 >= topMaskTotal)
+            || (topMarginCount >= 6 && topMarginLumaSum < topMarginCount * 165);
+
+        int thr = Math.Max(2, face.Width / 14);
+        int valleyMax = Math.Max(2, face.Width / 22);
+        var bands = new List<(int StartRow, int EndRow, int Peak)>(4);
+        int bStart = -1, bPeak = 0;
+        for (int i = 0; i < rows; i++)
+        {
+            int c = rowCounts[i];
+            bool isValley = bStart >= 0 && c <= valleyMax && c * 4 <= bPeak
+                && i + 1 < rows && rowCounts[i + 1] > c && (i == 0 || rowCounts[i - 1] > c);
+            if (c >= thr && !isValley)
+            {
+                if (bStart < 0) { bStart = i; bPeak = c; }
+                else if (c > bPeak) bPeak = c;
+            }
+            else if (bStart >= 0)
+            {
+                bands.Add((y0 + bStart - face.Top, y0 + i - 1 - face.Top, bPeak));
+                bStart = -1;
+                bPeak = 0;
+            }
+        }
+        if (bStart >= 0)
+            bands.Add((y0 + bStart - face.Top, y0 + rows - 1 - face.Top, bPeak));
+
+        if (bands.Count is < 1 or > 3) return null;
+        for (int i = 0; i < bands.Count; i++)
+            if (bands[i].EndRow - bands[i].StartRow + 1 > face.Height * 0.145) return null;
+
+        var first = bands[0];
+        var last = bands[^1];
+        if (last.Peak < face.Width * 0.38 || last.EndRow > face.Height * 0.49) return null;
+        int span = last.EndRow - first.StartRow + 1;
+
+        if (bands.Count == 3)
+        {
+            if (first.Peak >= face.Width * 0.15 && bands[1].Peak >= face.Width * 0.15
+                && span >= face.Height * 0.19 && span <= face.Height * 0.38)
+                return "三萬";
+            return null;
+        }
+        if (bands.Count == 2)
+        {
+            if (topOccluded) return null;
+            int gap = last.StartRow - first.EndRow;
+            if (first.Peak >= face.Width * 0.16 && last.Peak >= first.Peak * 1.18
+                && gap >= Math.Max(2, (int)(face.Height * 0.035))
+                && span >= face.Height * 0.16 && span <= face.Height * 0.34)
+                return "二萬";
+            return null;
+        }
+        if (topOccluded) return null;
+        if (span <= face.Height * 0.13 && first.StartRow >= face.Height * 0.10 && last.EndRow <= face.Height * 0.28)
+            return "一萬";
+        return null;
+    }
+
     // The one character has a single horizontal stroke. Taller blue ink is evidence against that name.
     internal static bool HasTallWanRank(PixelImage image, Rectangle face)
         => HasTallWanRank(image, face, Coverage.None);
@@ -543,7 +674,9 @@ internal static class TileReader
             Template template = templates[coarse[i].Template];
             if (!template.Name.EndsWith('萬') || (excludeOneWan && template.Name == "一萬")
                 || coarse[i].Score < bestCoarse - 0.22f) continue;
-            var fine = FineScoreFast(image, cover, template, coarse[i]);
+            var fine = dense
+                ? FineScore(image, cover, template, coarse[i], dense: true)
+                : FineScoreFast(image, cover, template, coarse[i]);
             float topBest = TopHalfScore(image, cover, template, fine);
             for (int dy = -1; dy <= 1; dy++)
             for (int dx = -1; dx <= 1; dx++)
@@ -735,33 +868,15 @@ internal static class TileReader
         string bestName = templates[refined[0].Template].Name;
         float best = refined[0].Score;
         float second = refined.Length > 1 ? refined[1].Score : -1f;
+        var bestBounds = new Rectangle(refined[winner].X, refined[winner].Y, refined[winner].W, refined[winner].H);
         if (bestName.EndsWith('萬') || (refined.Length > 1 && templates[refined[1].Template].Name.EndsWith('萬')))
         {
-            float bestTop = float.NegativeInfinity;
-            float secondTop = float.NegativeInfinity;
-            float bestFine = float.NegativeInfinity;
-            int wanWinner = -1;
-            for (int i = 0; i < refined.Length; i++)
-            {
-                string name = templates[refined[i].Template].Name;
-                if (!name.EndsWith('萬') || (excludeOneWan && name == "一萬")) continue;
-                float top = TopHalfScore(image, cover, templates[refined[i].Template], refined[i]);
-                if (top > bestTop)
-                {
-                    secondTop = bestTop;
-                    bestTop = top;
-                    bestFine = refined[i].Score;
-                    wanWinner = i;
-                }
-                else if (top > secondTop)
-                {
-                    secondTop = top;
-                }
-            }
-            if (wanWinner < 0 || !IsConfidentWanTop(bestTop, secondTop, bestFine, dense: true)) return (null, 0, dense, default);
-            winner = wanWinner;
-            bestName = templates[refined[winner].Template].Name;
-            best = bestTop;
+            var wide = CoarseWan(image, cover, templates);
+            var verified = VerifyWan(image, cover, templates, wide.Length > 0 ? wide : coarse, excludeOneWan, dense: true);
+            if (verified.Name is null) return (null, 0, dense, default);
+            bestName = verified.Name;
+            best = verified.Score;
+            bestBounds = verified.Bounds;
         }
         else if (best < 0.40f || best - second < 0.012f)
         {
@@ -769,7 +884,7 @@ internal static class TileReader
         }
 
         if (!FitsKind(cover.Kind, bestName)) return (null, 0, dense, default);
-        return (bestName, best, dense, new Rectangle(refined[winner].X, refined[winner].Y, refined[winner].W, refined[winner].H));
+        return (bestName, best, dense, bestBounds);
     }
 
     private static (string? Name, float Score, bool Dense, Rectangle Bounds) MatchMaskedAll(
@@ -849,27 +964,50 @@ internal static class TileReader
 
         const int cols = SmallCols, rows = SmallRows;
         Span<float> obs = stackalloc float[cols * rows * 3];
+        double aspect = templates[index[0]].Height / (double)templates[index[0]].Width;
+        bool clippedHeight = bounds.Height < bounds.Width * 1.26;
         ReadOnlySpan<float> scales = [0.84f, 0.94f, 1.02f, 1.12f];
         foreach (float scale in scales)
         {
             int tw = Math.Max(12, (int)Math.Round(bounds.Width * scale));
-            int th = Math.Max(16, (int)Math.Round(bounds.Height * scale));
+            int th = clippedHeight
+                ? Math.Max(16, (int)Math.Round(tw * aspect))
+                : Math.Max(16, (int)Math.Round(bounds.Height * scale));
             for (int dy = -10; dy <= 10; dy += 3)
             for (int dx = -8; dx <= 8; dx += 3)
             {
                 int x = bounds.X + (bounds.Width - tw) / 2 + dx;
                 int y = bounds.Y + (bounds.Height - th) / 2 + dy;
-                float energy = SampleSmall(image, cover, x, y, tw, th, obs);
-                if (energy < 1e-3f) continue;
-                for (int i = 0; i < index.Count; i++)
+                Probe(image, cover, templates, index, best, obs, x, y, tw, th);
+            }
+            if (clippedHeight)
+            {
+                int bottomAnchor = bounds.Bottom - th;
+                int topAnchor = bounds.Top;
+                for (int dy = -6; dy <= 6; dy += 3)
+                for (int dx = -6; dx <= 6; dx += 3)
                 {
-                    float score = ScoreSmall(obs, energy, templates[index[i]]);
-                    if (score > best[i].Score)
-                        best[i] = (score, index[i], x, y, tw, th);
+                    int x = bounds.X + (bounds.Width - tw) / 2 + dx;
+                    Probe(image, cover, templates, index, best, obs, x, bottomAnchor + dy, tw, th);
+                    Probe(image, cover, templates, index, best, obs, x, topAnchor + dy, tw, th);
                 }
             }
         }
         return best;
+
+        static void Probe(PixelImage img, Coverage cov, Template[] tpls, List<int> idx,
+            (float Score, int Template, int X, int Y, int W, int H)[] bestArr, Span<float> buf,
+            int x, int y, int tw, int th)
+        {
+            float energy = SampleSmall(img, cov, x, y, tw, th, buf);
+            if (energy < 1e-3f) return;
+            for (int i = 0; i < idx.Count; i++)
+            {
+                float score = ScoreSmall(buf, energy, tpls[idx[i]]);
+                if (score > bestArr[i].Score)
+                    bestArr[i] = (score, idx[i], x, y, tw, th);
+            }
+        }
     }
 
     private static (float Score, int Template, int X, int Y, int W, int H)[] CoarseScores(
@@ -887,27 +1025,50 @@ internal static class TileReader
 
         const int cols = SmallCols, rows = SmallRows;
         Span<float> obs = stackalloc float[cols * rows * 3];
+        double aspect = templates[index[0]].Height / (double)templates[index[0]].Width;
+        bool clippedHeight = bounds.Height < bounds.Width * 1.26;
         ReadOnlySpan<float> scales = [0.84f, 0.94f, 1.02f, 1.12f];
         foreach (float scale in scales)
         {
             int tw = Math.Max(12, (int)Math.Round(bounds.Width * scale));
-            int th = Math.Max(16, (int)Math.Round(bounds.Height * scale));
+            int th = clippedHeight
+                ? Math.Max(16, (int)Math.Round(tw * aspect))
+                : Math.Max(16, (int)Math.Round(bounds.Height * scale));
             for (int dy = -10; dy <= 10; dy += 3)
             for (int dx = -8; dx <= 8; dx += 3)
             {
                 int x = bounds.X + (bounds.Width - tw) / 2 + dx;
                 int y = bounds.Y + (bounds.Height - th) / 2 + dy;
-                float energy = SampleSmall(image, cover, x, y, tw, th, obs);
-                if (energy < 1e-3f) continue;
-                for (int i = 0; i < index.Count; i++)
+                Probe(image, cover, templates, index, best, obs, x, y, tw, th);
+            }
+            if (clippedHeight)
+            {
+                int bottomAnchor = bounds.Bottom - th;
+                int topAnchor = bounds.Top;
+                for (int dy = -6; dy <= 6; dy += 3)
+                for (int dx = -6; dx <= 6; dx += 3)
                 {
-                    float score = ScoreSmall(obs, energy, templates[index[i]]);
-                    if (score > best[i].Score)
-                        best[i] = (score, index[i], x, y, tw, th);
+                    int x = bounds.X + (bounds.Width - tw) / 2 + dx;
+                    Probe(image, cover, templates, index, best, obs, x, bottomAnchor + dy, tw, th);
+                    Probe(image, cover, templates, index, best, obs, x, topAnchor + dy, tw, th);
                 }
             }
         }
         return best;
+
+        static void Probe(PixelImage img, Coverage cov, Template[] tpls, List<int> idx,
+            (float Score, int Template, int X, int Y, int W, int H)[] bestArr, Span<float> buf,
+            int x, int y, int tw, int th)
+        {
+            float energy = SampleSmall(img, cov, x, y, tw, th, buf);
+            if (energy < 1e-3f) return;
+            for (int i = 0; i < idx.Count; i++)
+            {
+                float score = ScoreSmall(buf, energy, tpls[idx[i]]);
+                if (score > bestArr[i].Score)
+                    bestArr[i] = (score, idx[i], x, y, tw, th);
+            }
+        }
     }
 
     private static float SampleSmall(PixelImage image, Coverage cover, int x, int y, int w, int h, Span<float> obs)
