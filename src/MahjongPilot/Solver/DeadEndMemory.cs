@@ -33,6 +33,10 @@ internal sealed class DeadEndMemory
         TypeInfoResolver = new DefaultJsonTypeInfoResolver()
     };
     private static readonly ConcurrentDictionary<string, object> PersistenceLocks = [];
+    private static readonly ConcurrentDictionary<string, long> PersistenceVersions = [];
+    private long lastSyncedVersion = -1;
+    private DateTime lastSyncedWriteTimeUtc;
+    private long lastSyncedLength = -1;
     private readonly HashSet<string> observedStates = [];
     private readonly HashSet<string> failedEdges = [];
     private readonly HashSet<string> confirmedEdges = [];
@@ -87,8 +91,7 @@ internal sealed class DeadEndMemory
     internal string ObserveState(BoardView board, Rectangle boardArea, GameMode mode)
     {
         string key = StateKey(board, boardArea, mode);
-        observedStates.Add(key);
-        Persist();
+        if (observedStates.Add(key)) Persist();
         return key;
     }
 
@@ -97,17 +100,16 @@ internal sealed class DeadEndMemory
     {
         if (string.IsNullOrEmpty(stateKey)) return;
         string edge = EdgeKey(stateKey, move, board.TileWidth, boardArea, mode);
+        bool changed;
         if (confirmed)
         {
-            confirmedEdges.Add(edge);
-            failedEdges.Remove(edge);
+            changed = confirmedEdges.Add(edge) | failedEdges.Remove(edge);
         }
         else
         {
-            failedEdges.Add(edge);
-            confirmedEdges.Remove(edge);
+            changed = failedEdges.Add(edge) | confirmedEdges.Remove(edge);
         }
-        Persist();
+        if (changed) Persist();
     }
 
     internal Move[] OrderRecordedRoutes(string stateKey, Move[] moves, BoardView board,
@@ -131,10 +133,14 @@ internal sealed class DeadEndMemory
         Rectangle boardArea, GameMode mode)
     {
         if (string.IsNullOrEmpty(stateKey)) return;
-        stateCandidates[stateKey] = moves
-            .Select(move => EdgeKey(stateKey, move, board.TileWidth, boardArea, mode))
+        string[] next = moves
+            .Select(move => MoveKey(move, board.TileWidth, boardArea, mode))
             .Distinct(StringComparer.Ordinal)
             .ToArray();
+        if (stateCandidates.TryGetValue(stateKey, out string[]? existing)
+            && existing.SequenceEqual(next, StringComparer.Ordinal))
+            return;
+        stateCandidates[stateKey] = next;
         Persist();
     }
 
@@ -153,13 +159,17 @@ internal sealed class DeadEndMemory
     private void LoadPersisted()
     {
         if (persistencePath is null || !File.Exists(persistencePath)) return;
+        string fullPath = Path.GetFullPath(persistencePath);
         for (int attempt = 0; attempt < 3; attempt++)
         {
             try
             {
-                var saved = JsonSerializer.Deserialize<Persisted>(File.ReadAllText(persistencePath), JsonOptions);
+                Persisted? saved;
+                using (FileStream stream = File.OpenRead(fullPath))
+                    saved = JsonSerializer.Deserialize<Persisted>(stream, JsonOptions);
                 if (saved is null) return;
                 MergePersisted(saved);
+                UpdateSyncMetadata(fullPath);
                 return;
             }
             catch (IOException) when (attempt < 2) { LogRetry("read", attempt + 1, null); Thread.Sleep(40 * (attempt + 1)); }
@@ -215,7 +225,8 @@ internal sealed class DeadEndMemory
                 try
                 {
                     if (persistenceFault?.Invoke(attempt) is { } injected) throw injected;
-                    MergeFromDisk(fullPath);
+                    if (NeedsDiskMerge(fullPath))
+                        MergeFromDisk(fullPath);
 
                     string? directory = Path.GetDirectoryName(fullPath);
                     if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
@@ -226,8 +237,11 @@ internal sealed class DeadEndMemory
                         failedChoices.ToArray(), searchFrontier.ToArray(), searchRoute,
                         hotspots.ToArray(), BoardModel.HasTiles ? BoardModel.ToSnapshot() : null,
                         exhaustedStates.ToArray());
-                    File.WriteAllText(temporary, JsonSerializer.Serialize(saved, JsonOptions));
+                    using (FileStream stream = File.Create(temporary))
+                        JsonSerializer.Serialize(stream, saved, JsonOptions);
                     File.Move(temporary, fullPath, true);
+                    long version = PersistenceVersions.AddOrUpdate(fullPath, 1, static (_, v) => v + 1);
+                    UpdateSyncMetadata(fullPath, version);
                     if (attempt > 0) Log($"write recovered after {attempt} retry attempt(s)");
                     return;
                 }
@@ -283,12 +297,34 @@ internal sealed class DeadEndMemory
         }
     }
 
+    private bool NeedsDiskMerge(string fullPath)
+    {
+        if (!File.Exists(fullPath)) return false;
+        if (lastSyncedLength < 0) return true;
+        var info = new FileInfo(fullPath);
+        long currentVersion = PersistenceVersions.GetOrAdd(fullPath, 0);
+        return currentVersion != lastSyncedVersion
+            || info.LastWriteTimeUtc != lastSyncedWriteTimeUtc
+            || info.Length != lastSyncedLength;
+    }
+
+    private void UpdateSyncMetadata(string fullPath, long? knownVersion = null)
+    {
+        if (!File.Exists(fullPath)) return;
+        var info = new FileInfo(fullPath);
+        lastSyncedVersion = knownVersion ?? PersistenceVersions.GetOrAdd(fullPath, 0);
+        lastSyncedWriteTimeUtc = info.LastWriteTimeUtc;
+        lastSyncedLength = info.Length;
+    }
+
     private void MergeFromDisk(string fullPath)
     {
         if (!File.Exists(fullPath)) return;
         try
         {
-            var disk = JsonSerializer.Deserialize<Persisted>(File.ReadAllText(fullPath), JsonOptions);
+            Persisted? disk;
+            using (FileStream stream = File.OpenRead(fullPath))
+                disk = JsonSerializer.Deserialize<Persisted>(stream, JsonOptions);
             if (disk is not null) MergePersisted(disk);
         }
         catch (JsonException error)
@@ -423,12 +459,17 @@ internal sealed class DeadEndMemory
         BoardModel.MergeSnapshot(saved.BoardModel);
         foreach (var pair in saved.StateCandidates ?? [])
         {
+            string prefix = pair.Key + "|";
+            string[] normalized = (pair.Value ?? [])
+                .Select(v => v.StartsWith(prefix, StringComparison.Ordinal) ? v[prefix.Length..] : v)
+                .Distinct(StringComparer.Ordinal)
+                .ToArray();
             if (!stateCandidates.TryGetValue(pair.Key, out string[]? existing))
             {
-                stateCandidates[pair.Key] = pair.Value ?? [];
+                stateCandidates[pair.Key] = normalized;
                 continue;
             }
-            stateCandidates[pair.Key] = existing.Concat(pair.Value ?? [])
+            stateCandidates[pair.Key] = existing.Concat(normalized)
                 .Distinct(StringComparer.Ordinal).ToArray();
         }
         failedChoices.UnionWith(saved.FailedChoices ?? []);
@@ -520,7 +561,7 @@ internal sealed class DeadEndMemory
         return hash.ToString("X16", CultureInfo.InvariantCulture);
     }
 
-    private static string EdgeKey(string stateKey, Move move, int tileWidth, Rectangle boardArea, GameMode mode)
+    private static string MoveKey(Move move, int tileWidth, Rectangle boardArea, GameMode mode)
     {
         int width = Math.Max(16, tileWidth);
         int height = Math.Max(22, (int)Math.Round(width * 1.35));
@@ -534,8 +575,11 @@ internal sealed class DeadEndMemory
         }
         string first = Slot(move.First), second = Slot(move.Second);
         if (string.CompareOrdinal(first, second) > 0) (first, second) = (second, first);
-        return stateKey + "|" + mode + "|" + first + "|" + second;
+        return mode + "|" + first + "|" + second;
     }
+
+    private static string EdgeKey(string stateKey, Move move, int tileWidth, Rectangle boardArea, GameMode mode)
+        => stateKey + "|" + MoveKey(move, tileWidth, boardArea, mode);
 
     internal bool RecordFailedChoice(Move move)
     {
