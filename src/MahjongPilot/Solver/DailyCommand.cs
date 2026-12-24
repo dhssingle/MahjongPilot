@@ -246,9 +246,9 @@ internal static class DailyCommand
                     {
                         nav.DismissUntil(screen => HasDailyTabs(screen, today), "returning from the challenge", allowLeave: false);
                         bool confirmedComplete = false;
-                        for (int attempt = 0; attempt < 3; attempt++)
+                        for (int attempt = 0; attempt < 8; attempt++)
                         {
-                            runControl.Wait(600);
+                            runControl.Wait(200);
                             cards = Refresh(nav, date);
                             if (cards.SingleOrDefault(item => item.Mode == mode)?.Availability == ChallengeAvailability.Completed)
                             {

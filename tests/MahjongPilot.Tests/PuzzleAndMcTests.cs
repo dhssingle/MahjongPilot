@@ -381,6 +381,21 @@ public sealed class PuzzleAndMcTests
         Assert.False(GamePlayer.CanUseMcFastLane(true, true, winPlan, 0, nearEnd: false, streak: 12));
     }
 
+    [Fact]
+    public void BoardReaderKnownProjectionFallsBackCleanlyOnBlankImage()
+    {
+        var layout = PuzzleLayout.FromSlots("mini", "Mini", "easy", 10, 6, 1,
+            [new(0, 2, 0, 0), new(1, 4, 0, 0), new(2, 6, 0, 0), new(3, 8, 0, 0)]);
+        var proj = new BoardProjection(100, 100, 32, 42, -6, -10, 60, 80);
+        using var bmp = new Bitmap(800, 600);
+        using (var g = Graphics.FromImage(bmp)) g.Clear(Color.DarkSlateBlue);
+        var image = new MahjongPilot.Capture.PixelImage(bmp);
+        BoardView view = new BoardReader().Read(image, new Rectangle(0, 80, 800, 500),
+            Theme.Tranquility, TileStyle.Standard, default,
+            knownLayout: layout, knownProjection: proj);
+        Assert.Empty(view.Faces);
+    }
+
     private static byte[] BuildSyntheticPuzzle(
         string difficulty, int orderId, string preview, string title,
         byte w, byte h, byte z, (byte X, byte Y, byte Z, byte F)[] slots)

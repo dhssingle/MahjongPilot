@@ -311,7 +311,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                 ? checkpointIndex : -1;
             bool timed = Timed(live.Mode);
             desktop.Click(window, move.A);
-            WaitMs(timed ? 16 : 38);
+            WaitMs(timed ? 16 : 22);
             CheckStop();
             desktop.Click(window, move.B);
             desktop.MovePointer(window, Gutter(state.Hud));
@@ -1131,7 +1131,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
     private PixelImage WaitForSettledBoard(PixelImage previous, Rectangle board, bool fastTimed = false)
     {
         int maxAttempts = fastTimed ? 10 : 12;
-        int delayMs = fastTimed ? 45 : 65;
+        int delayMs = fastTimed ? 28 : 40;
         int threshold = fastTimed ? 4 : 3;
         int stableFrames = 0;
         for (int attempt = 0; attempt < maxAttempts; attempt++)
@@ -1139,10 +1139,9 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
             WaitMs(delayMs);
             using var shot = desktop.Capture(window);
             var current = new PixelImage(shot);
-            int changed = BoardGridDiff(previous, current, board, out int strongChanged);
+            int changed = BoardGridDiff(previous, current, board, out int strongChanged, ignoreTrayCorner: true);
             bool stable = changed <= threshold && strongChanged <= 1
-                && !UndoTray.Changed(previous, current, board)
-                && !TrayApproachChanged(previous, current, board);
+                && !UndoTray.Changed(previous, current, board);
             stableFrames = stable ? stableFrames + 1 : 0;
             previous = current;
             if (stableFrames >= 2) break;
@@ -1151,15 +1150,16 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
     }
 
     private static int BoardGridDiff(PixelImage a, PixelImage b, Rectangle board)
-        => BoardGridDiff(a, b, board, out _);
+        => BoardGridDiff(a, b, board, out _, ignoreTrayCorner: false);
 
-    private static int BoardGridDiff(PixelImage a, PixelImage b, Rectangle board, out int strongChanged)
+    private static int BoardGridDiff(PixelImage a, PixelImage b, Rectangle board, out int strongChanged, bool ignoreTrayCorner = false)
     {
         int changed = 0;
         strongChanged = 0;
         for (int y = 1; y < 21; y++)
         for (int x = 1; x < 31; x++)
         {
+            if (ignoreTrayCorner && x >= 22 && y >= 13) continue;
             int px = board.X + board.Width * x / 31, py = board.Y + board.Height * y / 21;
             int diff = a[px, py].Difference(b[px, py]);
             if (diff > 27) changed++;
@@ -1193,7 +1193,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
 
     private Bitmap WaitForFrame(bool fast = false)
     {
-        WaitMs(fast ? 25 : 75);
+        WaitMs(fast ? 20 : 40);
         return desktop.Capture(window);
     }
 
@@ -1251,7 +1251,8 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
             ? boardTracker.BuildRemovedArray(lockedLayout.Slots.Length)
             : null;
         var board = boardReader.Read(image, hud.Board, settings.Theme, settings.Style, token, hud.ThemeSampleY,
-            hud.Counters, recovery, allowGold, knownLayout: lockedLayout, removedSlots: removedSlots);
+            hud.Counters, recovery, allowGold, knownLayout: lockedLayout, removedSlots: removedSlots,
+            knownProjection: recovery ? null : lockedProjection);
         if (lightningPreview.Length > 0)
             board = AddVisibleLightning(image, hud, board);
 

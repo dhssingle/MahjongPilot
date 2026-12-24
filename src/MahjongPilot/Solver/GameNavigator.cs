@@ -419,7 +419,7 @@ internal sealed class GameNavigator(
                 continue;
             }
             if (HasDealtTiles(screen, mode, settings)) return;
-            WaitMs(120);
+            WaitMs(80);
         }
         throw new InvalidOperationException($"Could not confirm the game screen within {navigation.TotalSeconds:0}s after waiting for the tiles to finish dealing.");
     }
@@ -485,7 +485,7 @@ internal sealed class GameNavigator(
             {
                 previous = null;
             }
-            WaitMs(120);
+            WaitMs(80);
         }
     }
 
@@ -584,7 +584,7 @@ internal sealed class GameNavigator(
             clicks++;
             WaitMs(55);
             Park(position, screen);
-            WaitMs(clickedBack ? 700 : 400);
+            WaitMs(clickedBack ? 400 : 220);
         }
         throw new InvalidOperationException($"Could not return to Daily Challenges within {navigation.TotalSeconds:0}s after {description}.");
     }

@@ -26,7 +26,7 @@ internal readonly record struct Candidate(Rectangle Bounds, FaceKind Kind, bool 
 internal sealed class BoardReader
 {
     private GameTextReader? textReader;
-    public BoardView Read(PixelImage image, Rectangle boardArea, Theme theme, TileStyle style, CancellationToken token, int hudCenter = -1, LightningCounter[]? lightning = null, bool recovery = false, bool allowGold = true, PuzzleLayout? knownLayout = null, bool[]? removedSlots = null)
+    public BoardView Read(PixelImage image, Rectangle boardArea, Theme theme, TileStyle style, CancellationToken token, int hudCenter = -1, LightningCounter[]? lightning = null, bool recovery = false, bool allowGold = true, PuzzleLayout? knownLayout = null, bool[]? removedSlots = null, BoardProjection? knownProjection = null)
     {
         if (boardArea.Width < 90 || boardArea.Height < 90
             || !new Rectangle(0, 0, image.Width, image.Height).Contains(boardArea))
@@ -34,6 +34,16 @@ internal sealed class BoardReader
 
         theme = theme == Theme.Auto ? GuessTheme(image, hudCenter < 0 ? boardArea.Top * 2 / 3 : hudCenter) : theme;
         TileReader.Prefetch(theme, style);
+
+        if (knownLayout is not null && knownProjection is { TileWidth: > 0 } proj && !recovery && style != TileStyle.Large)
+        {
+            GameTextReader? fastText = lightning is { Length: > 0 } ? (textReader ??= new GameTextReader()) : null;
+            if (TryReadFromKnownProjection(image, boardArea, theme, style, allowGold,
+                knownLayout, proj, removedSlots, lightning, fastText, token) is { } directBoard)
+            {
+                return directBoard;
+            }
+        }
         var candidates = new List<Candidate>();
         int minWidth = Math.Max(14, image.Width / 52);
         int maxWidth = Math.Min(image.Width / 4, boardArea.Height / 3);
@@ -382,6 +392,147 @@ internal sealed class BoardReader
         }
 
         return alignment;
+    }
+
+    private static BoardView? TryReadFromKnownProjection(
+        PixelImage image, Rectangle boardArea, Theme theme, TileStyle style, bool allowGold,
+        PuzzleLayout layout, BoardProjection proj, bool[]? removedSlots,
+        LightningCounter[]? lightning, GameTextReader? text, CancellationToken token)
+    {
+        int n = layout.Slots.Length;
+        var active = new bool[n];
+        for (int i = 0; i < n; i++)
+            active[i] = removedSlots is null || i >= removedSlots.Length || !removedSlots[i];
+
+        var order = new List<int>(n);
+        for (int i = 0; i < n; i++)
+        {
+            if (!active[i]) continue;
+            TileSlot s = layout.Slots[i];
+            bool exactCovered = false;
+            foreach (int c in layout.CoveredBy[i])
+            {
+                if (active[c] && layout.Slots[c].X == s.X && layout.Slots[c].Y == s.Y)
+                {
+                    exactCovered = true;
+                    break;
+                }
+            }
+            if (!exactCovered) order.Add(i);
+        }
+        if (order.Count == 0) return null;
+
+        // Visit higher Z first so exposed occlusion checks match rendered draw order.
+        order.Sort((a, b) => layout.Slots[b].Z.CompareTo(layout.Slots[a].Z));
+
+        var faces = new List<Face>(order.Count);
+        var occluders = new List<Rectangle>(order.Count);
+        foreach (int sid in order)
+        {
+            token.ThrowIfCancellationRequested();
+            TileSlot s = layout.Slots[sid];
+            Rectangle rect = proj.ProjectBounds(s.X, s.Y, s.Z);
+            if (!boardArea.Contains(rect) || InControlArea(rect, boardArea) || SitsOnUndoTray(image, rect, boardArea))
+                continue;
+
+            if (ProbeProjectedSlotAny(image, rect, occluders, theme, style, allowGold, lightning, text, token) is { } face)
+            {
+                faces.Add(face with { SlotId = sid, GridPos = (s.X, s.Y, s.Z), Shape = 175 + s.Z * 5 });
+                occluders.Add(rect);
+            }
+        }
+
+        if (faces.Count < (order.Count <= 6 ? Math.Max(2, order.Count) : 4))
+            return null;
+        if (removedSlots is not null && Array.IndexOf(removedSlots, true) >= 0 && faces.Count < order.Count * 0.55)
+            return null;
+
+        RefineBoardAvailability(image, faces, theme);
+        var presentSlots = new HashSet<int>(faces.Count);
+        for (int i = 0; i < faces.Count; i++)
+            if (faces[i].SlotId is { } sid) presentSlots.Add(sid);
+
+        for (int i = 0; i < faces.Count; i++)
+        {
+            if (faces[i].SlotId is not { } sid || !faces[i].Available) continue;
+            foreach (int cov in layout.CoveredBy[sid])
+            {
+                if (presentSlots.Contains(cov))
+                {
+                    faces[i] = faces[i] with { Available = false };
+                    break;
+                }
+            }
+        }
+
+        TileReader.Assign(image, faces, theme, style);
+
+        // Drift guard: if enough bright regular tiles were probed, confirm the template matcher agrees.
+        int checkedReg = 0, namedReg = 0;
+        for (int i = 0; i < faces.Count; i++)
+        {
+            Face f = faces[i];
+            if (f.Available && f.Kind == FaceKind.Regular)
+            {
+                checkedReg++;
+                if (!string.IsNullOrEmpty(f.Name) && f.NameScore >= 0.55f) namedReg++;
+            }
+        }
+        if (checkedReg >= 4 && namedReg * 2 < checkedReg)
+            return null;
+
+        Face[] ordered = faces.OrderBy(f => f.Bounds.Y).ThenBy(f => f.Bounds.X).ToArray();
+        var slotByOrdered = new int[ordered.Length];
+        var faceBySlot = new Dictionary<int, int>(ordered.Length);
+        for (int i = 0; i < ordered.Length; i++)
+        {
+            int sid = ordered[i].SlotId ?? -1;
+            slotByOrdered[i] = sid;
+            if (sid >= 0) faceBySlot[sid] = i;
+        }
+        var alignment = new LayoutAlignment(layout, proj, slotByOrdered, faceBySlot, 0, 1.0);
+        return new BoardView(theme, ordered, proj.TileWidth, alignment);
+    }
+
+    private static Face? ProbeProjectedSlotAny(
+        PixelImage image, Rectangle rect, List<Rectangle> occluders,
+        Theme theme, TileStyle style, bool allowGold,
+        LightningCounter[]? lightning, GameTextReader? text, CancellationToken token)
+    {
+        int valid = 0, regAny = 0, regBright = 0, amberAny = 0, amberBright = 0, greenAny = 0, greenBright = 0;
+        for (int yi = 2; yi <= 8; yi += 2)
+        for (int xi = 1; xi <= 7; xi += 2)
+        {
+            int px = rect.X + rect.Width * xi / 8;
+            int py = rect.Y + rect.Height * yi / 10;
+            if ((uint)px >= (uint)image.Width || (uint)py >= (uint)image.Height) continue;
+            bool blocked = false;
+            for (int oi = 0; oi < occluders.Count; oi++)
+                if (occluders[oi].Contains(px, py)) { blocked = true; break; }
+            if (blocked) continue;
+            valid++;
+            var (pk, avail) = Classify(image.GetUnchecked(px, py), theme);
+            if (pk == FaceKind.Regular) { regAny++; if (avail) regBright++; }
+            else if (pk == FaceKind.Amber) { amberAny++; if (avail) amberBright++; }
+            else if (pk == FaceKind.Green) { greenAny++; if (avail) greenBright++; }
+        }
+        if (valid < 4) return null;
+
+        if (lightning is { Length: > 0 } && text is not null && LightningReader.LooksLikeLightningFace(image, rect)
+            && LightningReader.ReadTile(image, rect, lightning, text, token) is { } counter)
+        {
+            return new Face(rect, FaceKind.Lightning, true, ReadPattern(image, rect, style), 175) { Lightning = counter };
+        }
+        if (amberAny >= 4 && amberAny >= regAny && amberAny >= greenAny)
+        {
+            FaceKind k = allowGold && LooksLikeGoldFace(image, rect) ? FaceKind.Gold : FaceKind.Amber;
+            return new Face(rect, k, amberBright * 2 >= amberAny, ReadPattern(image, rect, style), 175);
+        }
+        if (greenAny >= 4 && greenAny >= regAny)
+            return new Face(rect, FaceKind.Green, greenBright * 2 >= greenAny, ReadPattern(image, rect, style), 175);
+        if (regAny >= 4)
+            return new Face(rect, FaceKind.Regular, regBright * 2 >= regAny, ReadPattern(image, rect, style), 175);
+        return null;
     }
 
     private static Face? ProbeProjectedSlot(
