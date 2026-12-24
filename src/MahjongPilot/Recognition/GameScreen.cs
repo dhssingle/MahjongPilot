@@ -101,6 +101,43 @@ internal sealed class GameScreen(PixelImage image, TextWord[][] lines, GameTextR
         return false;
     }
 
+    public bool IsWinResult()
+    {
+        if (RetryChallenge() is not null || ResultDismiss() is null) return false;
+        Rectangle area = Area(0.04, 0.10, 0.72, 0.86);
+        return !Contains("挑战失败", area) && !Contains("挑战未完成", area)
+            && !Contains("挑戰失敗", area) && !Contains("挑戰未完成", area)
+            && !Contains("时间已耗尽", area) && !Contains("時間已耗盡", area);
+    }
+
+    public bool HasEarnedChallengeReward()
+    {
+        Rectangle area = Area(0.12, 0.25, 0.88, 0.72);
+        if (ContainsEarnedText(area)) return true;
+        if (Reader is { } reader && (Contains("奖励", area) || Contains("难度", area) || StartButton(Image) is not null))
+        {
+            string scaled = Clean(reader.ReadScaledText(Image, Area(0.20, 0.34, 0.80, 0.62), Token, scale: 2));
+            return ContainsEarnedSubstring(scaled);
+        }
+        return false;
+
+        bool ContainsEarnedText(Rectangle box)
+            => Contains("已经挣得", box) || Contains("已經掙得", box)
+                || Contains("已挣得", box) || Contains("已掙得", box)
+                || TextLines.SelectMany(line => line)
+                    .Where(word => box.Contains(Center(word.Bounds)))
+                    .Any(word => ContainsEarnedSubstring(Clean(word.Text)))
+                || TextLines.Any(line => ContainsEarnedSubstring(string.Concat(
+                    line.Where(word => box.Contains(Center(word.Bounds))).Select(word => Clean(word.Text)))));
+
+        static bool ContainsEarnedSubstring(string value)
+            => value.Contains("已经挣得", StringComparison.Ordinal)
+                || value.Contains("已經掙得", StringComparison.Ordinal)
+                || value.Contains("已挣得", StringComparison.Ordinal)
+                || value.Contains("已掙得", StringComparison.Ordinal)
+                || value.Contains("alreadyearned", StringComparison.OrdinalIgnoreCase);
+    }
+
     public Rectangle? StartChallenge()
     {
         if (HasLeavePrompt()) return null;
@@ -116,6 +153,8 @@ internal sealed class GameScreen(PixelImage image, TextWord[][] lines, GameTextR
             if (joined.StartsWith("开始", StringComparison.Ordinal))
                 return words.Select(word => word.Bounds).Aggregate(Rectangle.Union);
         }
+        if (Contains("正在加载", area) || Contains("正在加載", area))
+            return StartButton(Image);
         if (Contains("难度", area) || Contains("奖励", area))
             return StartButton(Image) ?? FallbackStartChallenge() ?? leftButton;
         return FallbackStartChallenge();

@@ -68,6 +68,12 @@ internal static class ChallengeCalendar
         return null;
     }
 
+    internal static (Rectangle Target, ChallengeAvailability Availability)? FindModeCardStatus(GameScreen screen, GameMode mode)
+    {
+        if (FindModeCard(screen, mode) is not { } target) return null;
+        return (target, ReadCardAvailability(screen, target, out _));
+    }
+
     public static Rectangle? CalendarTab(GameScreen screen) => screen.HasDailyHeader() && screen.BlockingPrompt is null
         ? screen.Locate("日历", screen.Area(0.04, 0.12, 0.72, 0.32)) : null;
 
@@ -260,46 +266,52 @@ internal static class ChallengeCalendar
         if (found.Any(card => card.Box is null)) return null;
 
         List<ChallengeCard> cards = [];
-        int halfW = Math.Max(80, screen.Image.Width * 10 / 100);
-        int cardH = Math.Max(135, screen.Image.Height * 22 / 100);
         foreach (var (mode, box) in found)
         {
             Rectangle label = box!.Value;
-            Point center = GameScreen.Center(label);
-            Rectangle upper = Rectangle.FromLTRB(Math.Max(0, center.X - halfW), Math.Max(0, label.Top - cardH),
-                Math.Min(screen.Image.Width, center.X + halfW), Math.Max(0, label.Top - 4));
-            string[] difficulty = Difficulties.Where(name => screen.Locate(name, upper) is not null).ToArray();
-            if (difficulty.Length == 0 && screen.Reader is { } reader)
-            {
-                Rectangle diffBox = Rectangle.FromLTRB(Math.Max(0, upper.Left - 14), Math.Max(0, upper.Top - 12),
-                    Math.Min(upper.Right, upper.Left + upper.Width * 58 / 100),
-                    Math.Min(upper.Bottom, upper.Top + upper.Height * 30 / 100));
-                string diffText = GameScreen.Clean(reader.ReadBrightText(screen.Image, diffBox, screen.Token));
-                difficulty = Difficulties.Where(name => diffText.Contains(name, StringComparison.Ordinal)).ToArray();
-            }
-            bool xp = screen.Contains("经验", upper) || screen.Locate("XP", upper) is not null;
-            bool medal = HasMedal(screen.Image, upper);
-            if (!xp && !medal)
-            {
-                xp = screen.Contains("经", upper);
-                if (!xp && screen.Reader is { } xpReader)
-                {
-                    Rectangle xpBox = Rectangle.FromLTRB(upper.Left, upper.Top + upper.Height * 12 / 100,
-                        upper.Right, Math.Min(upper.Bottom, upper.Top + upper.Height * 50 / 100));
-                    string xpText = GameScreen.Clean(xpReader.ReadBrightText(screen.Image, xpBox, screen.Token));
-                    xp = xpText.Contains("经验", StringComparison.Ordinal) || xpText.Contains("经", StringComparison.Ordinal)
-                        || xpText.Contains("XP", StringComparison.OrdinalIgnoreCase);
-                }
-            }
-            ChallengeAvailability availability = medal && !xp
-                ? ChallengeAvailability.Completed
-                : difficulty.Length == 1 && xp && !medal
-                    ? ChallengeAvailability.Pending
-                    : ChallengeAvailability.Unknown;
-            cards.Add(new(mode, difficulty.Length == 1 ? difficulty[0] : null, availability, label));
+            ChallengeAvailability availability = ReadCardAvailability(screen, label, out string? difficulty);
+            cards.Add(new(mode, difficulty, availability, label));
         }
 
         return cards.ToArray();
+    }
+
+    internal static ChallengeAvailability ReadCardAvailability(GameScreen screen, Rectangle label, out string? difficulty)
+    {
+        int halfW = Math.Max(80, screen.Image.Width * 10 / 100);
+        int cardH = Math.Max(135, screen.Image.Height * 22 / 100);
+        Point center = GameScreen.Center(label);
+        Rectangle upper = Rectangle.FromLTRB(Math.Max(0, center.X - halfW), Math.Max(0, label.Top - cardH),
+            Math.Min(screen.Image.Width, center.X + halfW), Math.Max(0, label.Top - 4));
+        string[] matchedDifficulty = Difficulties.Where(name => screen.Locate(name, upper) is not null).ToArray();
+        if (matchedDifficulty.Length == 0 && screen.Reader is { } reader)
+        {
+            Rectangle diffBox = Rectangle.FromLTRB(Math.Max(0, upper.Left - 14), Math.Max(0, upper.Top - 12),
+                Math.Min(upper.Right, upper.Left + upper.Width * 58 / 100),
+                Math.Min(upper.Bottom, upper.Top + upper.Height * 30 / 100));
+            string diffText = GameScreen.Clean(reader.ReadBrightText(screen.Image, diffBox, screen.Token));
+            matchedDifficulty = Difficulties.Where(name => diffText.Contains(name, StringComparison.Ordinal)).ToArray();
+        }
+        bool xp = screen.Contains("经验", upper) || screen.Locate("XP", upper) is not null;
+        bool medal = HasMedal(screen.Image, upper);
+        if (!xp && !medal)
+        {
+            xp = screen.Contains("经", upper);
+            if (!xp && screen.Reader is { } xpReader)
+            {
+                Rectangle xpBox = Rectangle.FromLTRB(upper.Left, upper.Top + upper.Height * 12 / 100,
+                    upper.Right, Math.Min(upper.Bottom, upper.Top + upper.Height * 50 / 100));
+                string xpText = GameScreen.Clean(xpReader.ReadBrightText(screen.Image, xpBox, screen.Token));
+                xp = xpText.Contains("经验", StringComparison.Ordinal) || xpText.Contains("经", StringComparison.Ordinal)
+                    || xpText.Contains("XP", StringComparison.OrdinalIgnoreCase);
+            }
+        }
+        difficulty = matchedDifficulty.Length == 1 ? matchedDifficulty[0] : null;
+        return medal && !xp
+            ? ChallengeAvailability.Completed
+            : matchedDifficulty.Length == 1 && xp && !medal
+                ? ChallengeAvailability.Pending
+                : ChallengeAvailability.Unknown;
     }
 
     private static (int Year, int Month)? MonthHeading(GameScreen screen)

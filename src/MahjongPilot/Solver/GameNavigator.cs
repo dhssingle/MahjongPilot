@@ -10,6 +10,8 @@ internal sealed class GameNavigator(
     WindowsDesktop desktop, nint handle, GameTextReader text, TimeSpan navigation, CancellationToken token, RunControl? control = null,
     bool activate = false, string? unresolvedDirectory = null, string? routeMemoryPath = null)
 {
+    private enum ReopenOutcome { Reopened, AlreadyCompleted }
+
     private readonly HudReader hud = new();
     private readonly BoardReader board = new();
     private nint activeHandle = handle;
@@ -47,6 +49,18 @@ internal sealed class GameNavigator(
                 {
                     budget.Token.ThrowIfCancellationRequested();
                     var (position, screen) = Observe();
+                    if ((moves > 0 || restarts > 0)
+                        && (screen.HasEarnedChallengeReward() || screen.IsWinResult()
+                            || ChallengeCalendar.FindModeCardStatus(screen, mode) is { Availability: ChallengeAvailability.Completed }))
+                    {
+                        if (screen.HasEarnedChallengeReward() && screen.CancelStartChallenge() is { } earnedCancel)
+                        {
+                            desktop.Click(position, GameScreen.Center(earnedCancel));
+                            WaitMs(400);
+                        }
+                        Console.Error.WriteLine("The challenge is already completed. Stopping retries.");
+                        return (0, moves, null);
+                    }
                     if (screen.StartChallenge() is { } intro)
                     {
                         GameMode modalMode = screen.StartChallengeMode();
@@ -134,7 +148,11 @@ internal sealed class GameNavigator(
                         {
                             restarts++;
                             Console.Error.WriteLine($"The timed-out board is stuck. Restarting attempt {restarts} of {settings.Restarts} from the recorded frontier.");
-                            RestartSameChallenge(mode, settings);
+                            if (RestartSameChallenge(mode, settings) == ReopenOutcome.AlreadyCompleted)
+                            {
+                                Console.Error.WriteLine("The challenge is already completed. Stopping retries.");
+                                return (0, moves, null);
+                            }
                             activePlayer = null;
                             continue;
                         }
@@ -143,6 +161,13 @@ internal sealed class GameNavigator(
                 }
 
                 GameScreen? stoppedScreen = activePlayer.RestartRequested ? null : Read();
+                if (stoppedScreen is not null
+                    && (stoppedScreen.IsWinResult() || stoppedScreen.HasEarnedChallengeReward()
+                        || ChallengeCalendar.FindModeCardStatus(stoppedScreen, mode) is { Availability: ChallengeAvailability.Completed }))
+                {
+                    Console.Error.WriteLine("The challenge is already completed. Stopping retries.");
+                    return (0, moves, null);
+                }
                 bool failed = stoppedScreen is not null && ShowsFailedChallenge(stoppedScreen);
                 if (GamePlayer.ShouldRestartAfterUndos(restarts, settings.Restarts)
                     && (activePlayer.RestartRequested || failed))
@@ -154,14 +179,22 @@ internal sealed class GameNavigator(
                     Console.Error.WriteLine($"The board is stuck. Restarting attempt {restarts} of {settings.Restarts} from the recorded tile patterns.");
                     try
                     {
-                        RestartSameChallenge(mode, settings);
+                        if (RestartSameChallenge(mode, settings) == ReopenOutcome.AlreadyCompleted)
+                        {
+                            Console.Error.WriteLine("The challenge is already completed. Stopping retries.");
+                            return (0, moves, null);
+                        }
                     }
                     catch (GameWindowFocusException) when (activate)
                     {
                         RestoreForeground(token);
                         try
                         {
-                            RestartSameChallenge(mode, settings);
+                            if (RestartSameChallenge(mode, settings) == ReopenOutcome.AlreadyCompleted)
+                            {
+                                Console.Error.WriteLine("The challenge is already completed. Stopping retries.");
+                                return (0, moves, null);
+                            }
                         }
                         catch (InvalidOperationException ex)
                         {
@@ -195,14 +228,22 @@ internal sealed class GameNavigator(
                     Console.Error.WriteLine($"The board could not be verified. Restarting attempt {restarts} of {settings.Restarts} from the recorded search frontier.");
                     try
                     {
-                        RestartSameChallenge(mode, settings);
+                        if (RestartSameChallenge(mode, settings) == ReopenOutcome.AlreadyCompleted)
+                        {
+                            Console.Error.WriteLine("The challenge is already completed. Stopping retries.");
+                            return (0, moves, null);
+                        }
                     }
                     catch (GameWindowFocusException) when (activate)
                     {
                         RestoreForeground(budget.Token);
                         try
                         {
-                            RestartSameChallenge(mode, settings);
+                            if (RestartSameChallenge(mode, settings) == ReopenOutcome.AlreadyCompleted)
+                            {
+                                Console.Error.WriteLine("The challenge is already completed. Stopping retries.");
+                                return (0, moves, null);
+                            }
                         }
                         catch (InvalidOperationException ex)
                         {
@@ -269,15 +310,14 @@ internal sealed class GameNavigator(
             Console.Error.WriteLine($"[{DateTime.Now:HH:mm:ss}] [route-memory] removed completed scope {challengeKey ?? "unknown"}.");
     }
 
-    private void RestartSameChallenge(GameMode mode, Settings settings)
+    private ReopenOutcome RestartSameChallenge(GameMode mode, Settings settings)
     {
         InvalidOperationException? last = null;
         for (int pass = 0; pass < 2; pass++)
         {
             try
             {
-                ReopenChallenge(mode, settings);
-                return;
+                return ReopenChallenge(mode, settings);
             }
             catch (InvalidOperationException ex)
             {
@@ -289,7 +329,7 @@ internal sealed class GameNavigator(
         throw last!;
     }
 
-    private void ReopenChallenge(GameMode mode, Settings settings)
+    private ReopenOutcome ReopenChallenge(GameMode mode, Settings settings)
     {
         bool reopened = false;
         int backs = 0;
@@ -297,6 +337,17 @@ internal sealed class GameNavigator(
         {
             DismissNoMovesDialog(mode);
             var (position, screen) = Observe();
+            if (hud.IsWin(screen.Image, mode, token) || screen.IsWinResult())
+                return ReopenOutcome.AlreadyCompleted;
+            if (screen.HasEarnedChallengeReward())
+            {
+                if (screen.CancelStartChallenge() is { } cancelEarned)
+                {
+                    desktop.Click(position, GameScreen.Center(cancelEarned));
+                    WaitMs(400);
+                }
+                return ReopenOutcome.AlreadyCompleted;
+            }
             if (screen.RetryChallenge() is { } retry)
             {
                 Console.Error.WriteLine("Retrying the same challenge from its result screen.");
@@ -328,10 +379,12 @@ internal sealed class GameNavigator(
                 WaitMs(700);
                 break;
             }
-            if (ChallengeCalendar.FindModeCard(screen, mode) is { } card)
+            if (ChallengeCalendar.FindModeCardStatus(screen, mode) is { } cardStatus)
             {
+                if (cardStatus.Availability == ChallengeAvailability.Completed)
+                    return ReopenOutcome.AlreadyCompleted;
                 Console.Error.WriteLine("Reopening the same challenge card.");
-                desktop.Click(position, GameScreen.Center(card));
+                desktop.Click(position, GameScreen.Center(cardStatus.Target));
                 reopened = true;
                 WaitMs(700);
                 continue;
@@ -350,8 +403,11 @@ internal sealed class GameNavigator(
         }
         if (!reopened)
             throw new InvalidOperationException("Could not reopen the same daily challenge.");
-        WaitForDealtTiles(mode, settings);
-        WaitForBoardSettled(mode, settings);
+        if (!WaitForDealtTiles(mode, settings, checkAlreadyEarned: true))
+            return ReopenOutcome.AlreadyCompleted;
+        if (!WaitForBoardSettled(mode, settings, checkAlreadyEarned: true))
+            return ReopenOutcome.AlreadyCompleted;
+        return ReopenOutcome.Reopened;
     }
 
     private void DismissNoMovesDialog(GameMode mode)
@@ -387,13 +443,23 @@ internal sealed class GameNavigator(
         WaitMs(550);
     }
 
-    private void WaitForDealtTiles(GameMode mode, Settings settings)
+    private bool WaitForDealtTiles(GameMode mode, Settings settings, bool checkAlreadyEarned = false)
     {
         var waiting = Stopwatch.StartNew();
         while (waiting.Elapsed < navigation)
         {
             var (position, screen) = Observe();
             if (screen.BlockingPrompt is { } prompt) throw new InvalidOperationException($"The game displayed {prompt}.");
+            if (checkAlreadyEarned && (screen.HasEarnedChallengeReward() || screen.IsWinResult()
+                || hud.IsWin(screen.Image, mode, token)))
+            {
+                if (screen.HasEarnedChallengeReward() && screen.CancelStartChallenge() is { } cancelBtn)
+                {
+                    desktop.Click(position, GameScreen.Center(cancelBtn));
+                    WaitMs(400);
+                }
+                return false;
+            }
             if (screen.StartChallenge() is { } startBtn)
             {
                 GameMode modalMode = screen.StartChallengeMode();
@@ -418,7 +484,7 @@ internal sealed class GameNavigator(
                 WaitMs(650);
                 continue;
             }
-            if (HasDealtTiles(screen, mode, settings)) return;
+            if (HasDealtTiles(screen, mode, settings)) return true;
             WaitMs(80);
         }
         throw new InvalidOperationException($"Could not confirm the game screen within {navigation.TotalSeconds:0}s after waiting for the tiles to finish dealing.");
@@ -439,7 +505,7 @@ internal sealed class GameNavigator(
                 && face.Pattern.Sum(value => value * value) > 135_000) >= 4;
     }
 
-    internal void WaitForBoardSettled(GameMode mode, Settings settings)
+    internal bool WaitForBoardSettled(GameMode mode, Settings settings, bool checkAlreadyEarned = false)
     {
         var sw = Stopwatch.StartNew();
         PixelImage? previous = null;
@@ -447,6 +513,16 @@ internal sealed class GameNavigator(
         while (sw.Elapsed.TotalSeconds < 6)
         {
             var (position, screen) = Observe();
+            if (checkAlreadyEarned && (screen.HasEarnedChallengeReward() || screen.IsWinResult()
+                || hud.IsWin(screen.Image, mode, token)))
+            {
+                if (screen.HasEarnedChallengeReward() && screen.CancelStartChallenge() is { } cancelBtn)
+                {
+                    desktop.Click(position, GameScreen.Center(cancelBtn));
+                    WaitMs(400);
+                }
+                return false;
+            }
             if (screen.StartChallenge() is { } intro && starts < 3)
             {
                 GameMode modalMode = screen.StartChallengeMode();
@@ -477,7 +553,7 @@ internal sealed class GameNavigator(
                         int px = area.X + area.Width * x / 31, py = area.Y + area.Height * y / 21;
                         if (previous[px, py].Difference(screen.Image[px, py]) > 27) changed++;
                     }
-                    if (changed <= 6 && HasDealtTiles(screen, mode, settings)) return;
+                    if (changed <= 6 && HasDealtTiles(screen, mode, settings)) return true;
                 }
                 previous = screen.Image;
             }
@@ -487,6 +563,7 @@ internal sealed class GameNavigator(
             }
             WaitMs(80);
         }
+        return true;
     }
 
     private static bool HasWhiteBanner(PixelImage image, Rectangle board)
@@ -557,8 +634,8 @@ internal sealed class GameNavigator(
             var (position, screen) = Observe();
             if (expected(screen)) return screen;
             Rectangle? backButton = allowLeave ? screen.Back() : null;
-            Rectangle? cancelIntro = screen.StartChallenge() is not null
-                ? screen.Locate("取消", screen.Area(0.45, 0.45, 0.85, 0.78)) : null;
+            Rectangle? cancelIntro = (screen.StartChallenge() is not null || screen.HasEarnedChallengeReward())
+                ? screen.CancelStartChallenge() : null;
             Rectangle? button = screen.LeaveDeadEnd() ?? (!allowLeave
                 ? screen.ResultDismiss() ?? screen.ContinueGame() ?? cancelIntro
                 : screen.HasLeavePrompt() ? screen.ConfirmLeave()

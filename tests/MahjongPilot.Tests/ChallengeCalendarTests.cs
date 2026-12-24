@@ -376,6 +376,66 @@ public sealed class ChallengeCalendarTests
         Assert.NotNull(ChallengeCalendar.FindModeCard(shortLabel, GameMode.MatchAttack));
     }
 
+    [Fact]
+    public void HasEarnedChallengeRewardAndLoadingStartGuardAndIsWinResult()
+    {
+        using var bitmap = new Bitmap(1500, 1165);
+        var px = new PixelImage(bitmap);
+
+        var earned = new GameScreen(px,
+        [
+            [new("难度：简单", new(620, 420, 180, 40))],
+            [new("奖励：已经挣得", new(620, 480, 240, 40))],
+            [new("正在加载", new(620, 620, 180, 40))]
+        ]);
+        Assert.True(earned.HasEarnedChallengeReward());
+        Assert.Null(earned.StartChallenge());
+
+        var unearned = new GameScreen(px,
+        [
+            [new("难度：简单", new(620, 420, 180, 40))],
+            [new("奖励：50经验值", new(620, 480, 240, 40))]
+        ]);
+        Assert.False(unearned.HasEarnedChallengeReward());
+        Assert.NotNull(unearned.StartChallenge());
+
+        var winBadge = new GameScreen(px,
+        [
+            [new("真棒！你已经赢取了银奖徽章！", new(300, 400, 480, 40))],
+            [new("确定", new(510, 840, 110, 42))]
+        ]);
+        Assert.True(winBadge.IsWinResult());
+
+        var winLevelUp = new GameScreen(px,
+        [
+            [new("升级！", new(650, 235, 195, 66))],
+            [new("您达到了", new(668, 360, 152, 36))],
+            [new("确定", new(707, 873, 91, 35))]
+        ]);
+        Assert.True(winLevelUp.IsWinResult());
+
+        var failure = new GameScreen(px,
+        [
+            [new("挑战未完成", new(420, 230, 260, 50))],
+            [new("再试一次", new(220, 840, 140, 42))],
+            [new("主页", new(510, 840, 110, 42))]
+        ]);
+        Assert.False(failure.IsWinResult());
+    }
+
+    [Fact]
+    public void FindModeCardStatusDistinguishesCompletedAndPending()
+    {
+        GameScreen screen = DrawCards(new DateOnly(2026, 12, 7), new DateOnly(2026, 12, 7));
+        var pending = ChallengeCalendar.FindModeCardStatus(screen, GameMode.MatchAttack);
+        Assert.NotNull(pending);
+        Assert.Equal(ChallengeAvailability.Pending, pending!.Value.Availability);
+
+        var completed = ChallengeCalendar.FindModeCardStatus(screen, GameMode.LightningTiles);
+        Assert.NotNull(completed);
+        Assert.Equal(ChallengeAvailability.Completed, completed!.Value.Availability);
+    }
+
     private static GameScreen DrawCards(DateOnly selected, DateOnly today)
     {
         using var bitmap = new Bitmap(1400, 1000);

@@ -272,15 +272,15 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
             if (!SameProgress(live, state.Hud)
                 || !hinted && (!LooksLikeSameFace(state.Image, before, move.First) || !LooksLikeSameFace(state.Image, before, move.Second)))
             {
-                if (applied > 10 && state.Hud.Mode is GameMode.DailyClassic or GameMode.Classic
-                    && IsCascadeOrWin(before, state.Hud.Mode))
+                if (applied > 0 && IsCascadeOrWin(before, state.Hud.Mode))
                 {
                     Console.Error.WriteLine($"Game completed after {applied} verified moves.");
                     return 0;
                 }
                 if (++rereads > 5 || applied == 0 && UndoTray.Changed(state.Image, before, live.Board))
                 {
-                    if (live.Mode == GameMode.DailyClassic && applied >= 15 && state.Board.Faces.Length <= 18
+                    if (applied > 0 && IsCascadeOrWin(before, live.Mode)
+                        || live.Mode == GameMode.DailyClassic && applied >= 15 && state.Board.Faces.Length <= 18
                         && WaitForWin(live.Mode, before))
                     {
                         Console.Error.WriteLine($"Game completed after {applied} verified moves.");
@@ -419,9 +419,21 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                 {
                     bool trayAbort = retryTrayChanged && (!stillPresent || progress);
                     if (trayAbort || (currentHud is not null && live.Remaining.HasValue && live.Remaining != currentHud.Remaining))
+                    {
+                        if (applied > 0 && hudReader.IsWin(retryImage, live.Mode, token))
+                        {
+                            Console.Error.WriteLine($"Game completed after {applied} verified moves.");
+                            return 0;
+                        }
                         return Stop($"The game did not confirm the pair ({move.A.X},{move.A.Y}) + ({move.B.X},{move.B.Y}).");
+                    }
                     if (currentHud is null && !stillPresent)
                     {
+                        if (applied > 0 && hudReader.IsWin(retryImage, live.Mode, token))
+                        {
+                            Console.Error.WriteLine($"Game completed after {applied} verified moves.");
+                            return 0;
+                        }
                         if (ConfirmedDeadEnd(retryImage))
                         {
                             if (DeferDeadEnd(branch, live.Mode)) continue;
@@ -458,7 +470,14 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                 bool resetTrayAbort = !resetCountUnchanged && UndoTray.Changed(before, resetImage, live.Board)
                     && (!resetStillPresent || (resetHud is not null && Accepted(live, resetHud)));
                 if (resetTrayAbort || (resetHud is null && !resetStillPresent))
+                {
+                    if (applied > 0 && hudReader.IsWin(resetImage, live.Mode, token))
+                    {
+                        Console.Error.WriteLine($"Game completed after {applied} verified moves.");
+                        return 0;
+                    }
                     return Stop("The board could not be verified after clearing the selection.");
+                }
                 if (resetHud is null) resetHud = currentHud ?? live;
                 bool trayQuiet = !UndoTray.Changed(before, resetImage, live.Board);
                 if (!hinted && (trayQuiet || resetCountUnchanged) && resetStillPresent)
@@ -770,15 +789,36 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
         EvictRejectedNear(move.A, move.B, state.Board.TileWidth);
         Console.Error.WriteLine($"Move {applied}: {DescribeMove(move)}");
         bool fastTimed = Timed(live.Mode);
+        bool isGoldMove = move.Special || move.First.Kind == FaceKind.Gold || move.Second.Kind == FaceKind.Gold;
+        int remainingModelGold = boardTracker is { Model.HasExactTopology: true } goldTracker && goldTracker.Model.Tiles.Count > 0
+            ? CountRemainingModelTiles(goldTracker, FaceKind.Gold)
+            : -1;
+        int removedCount = boardTracker is { Model.HasExactTopology: true } ? boardTracker.RemovedIds.Count : 0;
+        int totalModelTiles = boardTracker is { Model.HasExactTopology: true } ? boardTracker.Model.Tiles.Count : 0;
         bool lastDailyPair = next.Mode == GameMode.DailyClassic
-            && (state.Board.Faces.Length <= 2
-                || (boardTracker is { Model.HasExactTopology: true }
-                    && boardTracker.RemovedIds.Count >= boardTracker.Model.Tiles.Count));
-        bool scoreGoal = next.Mode == GameMode.ScoreAttack && next.Target > 0 && next.Score >= next.Target;
-        bool lightningGoal = next.Mode == GameMode.LightningTiles && live.Counters.Length == 1 && move.Special
-            && next.Counters.Length == 0;
-        bool nearEnd = lastDailyPair || scoreGoal || lightningGoal
+            && (state.Board.Faces.Length <= 2 || (totalModelTiles > 0 && removedCount >= totalModelTiles));
+        bool goldenGoal = IsGoalCompletionMove(next.Mode, live, next, isGoldMove, remainingModelGold,
+            state.Board.Faces.Length, removedCount, totalModelTiles) && next.Mode == GameMode.GoldenTiles;
+        bool matchGoal = IsGoalCompletionMove(next.Mode, live, next, isGoldMove, remainingModelGold,
+            state.Board.Faces.Length, removedCount, totalModelTiles) && next.Mode == GameMode.MatchAttack;
+        bool scoreGoal = IsGoalCompletionMove(next.Mode, live, next, isGoldMove, remainingModelGold,
+            state.Board.Faces.Length, removedCount, totalModelTiles) && next.Mode == GameMode.ScoreAttack;
+        bool lightningGoal = IsGoalCompletionMove(next.Mode, live, next, isGoldMove, remainingModelGold,
+            state.Board.Faces.Length, removedCount, totalModelTiles) && next.Mode == GameMode.LightningTiles;
+        bool planCompleted = activeOfflinePlan is { FullClear: true } && offlinePlanStep >= activeOfflinePlan.Steps.Length;
+        bool nextPlanStepIsGold = false;
+        if (next.Mode == GameMode.GoldenTiles && activeOfflinePlan is not null
+            && offlinePlanStep < activeOfflinePlan.Steps.Length && boardTracker is not null)
+        {
+            var (npa, npb) = activeOfflinePlan.Steps[offlinePlanStep];
+            var modelTiles = boardTracker.Model.Tiles;
+            nextPlanStepIsGold = (uint)npa < (uint)modelTiles.Count && modelTiles[npa].Kind == FaceKind.Gold
+                || (uint)npb < (uint)modelTiles.Count && modelTiles[npb].Kind == FaceKind.Gold;
+        }
+        bool nearEnd = lastDailyPair || goldenGoal || matchGoal || scoreGoal || lightningGoal || planCompleted
             || next.Remaining is <= 4
+            || (next.Mode == GameMode.GoldenTiles && (nextPlanStepIsGold || activeOfflinePlan is not { FullClear: true })
+                && ((next.Target > 0 && next.Progress >= next.Target - 1) || remainingModelGold is >= 0 and <= 2))
             || (next.Mode == GameMode.ScoreAttack && next.Target > 0 && next.Score >= next.Target - 400)
             || (next.Mode == GameMode.MatchAttack && next.Target > 0 && next.Progress >= next.Target - 1)
             || (next.Mode == GameMode.LightningTiles && live.Counters.Length <= 1);
@@ -828,11 +868,19 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
         var settledHud = !alreadySettled && (nearEnd || HudStripChanged(after, settledImage, live.Board))
             ? hudReader.Read(settledImage, next.Mode, token, next)
             : next;
-        lightningGoal = next.Mode == GameMode.LightningTiles && live.Counters.Length == 1 && move.Special
-            && (settledHud?.Counters.Length ?? next.Counters.Length) == 0;
+        Hud effectiveHud = settledHud ?? next;
+        goldenGoal = IsGoalCompletionMove(next.Mode, live, effectiveHud, isGoldMove, remainingModelGold,
+            state.Board.Faces.Length, removedCount, totalModelTiles) && next.Mode == GameMode.GoldenTiles;
+        matchGoal = IsGoalCompletionMove(next.Mode, live, effectiveHud, isGoldMove, remainingModelGold,
+            state.Board.Faces.Length, removedCount, totalModelTiles) && next.Mode == GameMode.MatchAttack;
+        scoreGoal = IsGoalCompletionMove(next.Mode, live, effectiveHud, isGoldMove, remainingModelGold,
+            state.Board.Faces.Length, removedCount, totalModelTiles) && next.Mode == GameMode.ScoreAttack;
+        lightningGoal = IsGoalCompletionMove(next.Mode, live, effectiveHud, isGoldMove, remainingModelGold,
+            state.Board.Faces.Length, removedCount, totalModelTiles) && next.Mode == GameMode.LightningTiles;
         if ((settledHud?.ReachedGoal == true && ConfirmGoalWin(settledHud, settledImage))
-            || settledHud is null && hudReader.IsWin(settledImage, next.Mode, token)
-            || (lastDailyPair || scoreGoal || lightningGoal) && WaitForWin(next.Mode, settledImage))
+            || (settledHud is null && WaitForWin(next.Mode, settledImage, nearEnd ? 28 : 6))
+            || ((lastDailyPair || goldenGoal || matchGoal || scoreGoal || lightningGoal || planCompleted)
+                && WaitForWin(next.Mode, settledImage)))
         {
             Console.Error.WriteLine($"Game completed after {applied} verified moves.");
             return true;
@@ -848,7 +896,8 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
         }
         bool shrunk = branch.TileWidth > 0 && state.Board.TileWidth < branch.TileWidth * .58;
         // A result card can be mistaken for a small board while the old HUD is still visible underneath.
-        if (shrunk && hudReader.IsWin(state.Image, next.Mode, token))
+        if ((shrunk || state.Moves.Length == 0 || (lockedLayout is not null && state.Board.Alignment is null))
+            && hudReader.IsWin(state.Image, next.Mode, token))
         {
             Console.Error.WriteLine($"Game completed after {applied} verified moves.");
             return true;
@@ -1212,11 +1261,40 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
         return hudReader.Read(new PixelImage(screenshot), hud.Mode, token, hud) is null;
     }
 
+    internal static bool IsGoalCompletionMove(GameMode mode, Hud live, Hud next,
+        bool isSpecialOrGoldMove, int remainingModelGold, int facesBeforeMove,
+        int removedCount, int totalModelTiles)
+        => mode switch
+        {
+            GameMode.DailyClassic => facesBeforeMove <= 2 || (totalModelTiles > 0 && removedCount >= totalModelTiles),
+            GameMode.GoldenTiles => (next.Target > 0
+                && (next.Progress >= next.Target || (isSpecialOrGoldMove && live.Progress >= next.Target - 1)))
+                || (isSpecialOrGoldMove && remainingModelGold == 0),
+            GameMode.MatchAttack => next.Target > 0
+                && (next.Progress >= next.Target || live.Progress >= next.Target - 1),
+            GameMode.ScoreAttack => next.Target > 0 && next.Score >= next.Target,
+            GameMode.LightningTiles => live.Counters.Length == 1 && isSpecialOrGoldMove && next.Counters.Length == 0,
+            _ => false
+        };
+
+    private static int CountRemainingModelTiles(KnownBoardModel.RunTracker tracker, FaceKind kind)
+    {
+        int count = 0;
+        var tiles = tracker.Model.Tiles;
+        for (int i = 0; i < tiles.Count; i++)
+        {
+            if (tiles[i].Kind == kind && !tracker.RemovedIds.Contains(tiles[i].Id))
+                count++;
+        }
+        return count;
+    }
+
     private bool WaitForWin(GameMode mode, PixelImage image, int maxAttempts = 28)
     {
         for (int attempt = 0; attempt < maxAttempts; attempt++)
         {
             if (hudReader.IsWin(image, mode, token)) return true;
+            if (HudReader.LooksLikeNoMovesPanel(image)) return false;
             WaitMs(210);
             using var screenshot = desktop.Capture(window);
             image = new PixelImage(screenshot);
@@ -2178,6 +2256,11 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
         {
             using var frame = desktop.Capture(window);
             var image = new PixelImage(frame);
+            if (applied > 0 && IsCascadeOrWin(image, state.Hud.Mode))
+            {
+                Console.Error.WriteLine($"Game completed after {applied} verified moves.");
+                return 0;
+            }
             if (ConfirmedDeadEnd(image))
             {
                 Console.Error.WriteLine("The game reported no more matches.");

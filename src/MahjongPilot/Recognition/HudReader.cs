@@ -143,6 +143,7 @@ internal sealed partial class HudReader
                 target = goalScore;
             }
         }
+        bool observedTarget = target.HasValue;
         target ??= previous?.Target;
         if (value is null && target.HasValue)
         {
@@ -157,6 +158,7 @@ internal sealed partial class HudReader
         {
             target = expected;
             value = null;
+            observedTarget = false;
         }
         if (mode == GameMode.MatchAttack && previous?.Progress is { } prior
             && value is { } observed && (observed < prior || observed > prior + 1))
@@ -169,7 +171,7 @@ internal sealed partial class HudReader
                 value = null;
             score = value;
         }
-        if (score is null && value is null && target is null && counters.Length == 0 && !dailyClassicPanel) return null;
+        if (score is null && value is null && !observedTarget && counters.Length == 0 && !dailyClassicPanel) return null;
 
         return new Hud(mode, null, null, score, value, target ?? previous?.Target,
             Rectangle.FromLTRB(0, stripY + w * 29 / 1000, w, bottom - w / 30), themeY) { Counters = counters };
@@ -262,10 +264,31 @@ internal sealed partial class HudReader
     {
         int w = image.Width, h = image.Height;
         string result = Normalize(text.Read(image, new Rectangle(w / 10, h / 9, w * 8 / 10, h * 2 / 3), token));
-        return result.Contains("challengecomplete") || result.Contains("challengewon")
-            || result.Contains("挑战完成") || result.Contains("完成挑战") || result.Contains("挑战成功")
-            || (mode == GameMode.Classic && (result.Contains("youwon") || result.Contains("puzzlecomplete")
-                || result.Contains("你赢了") || result.Contains("你贏了") || result.Contains("牌局完成")));
+        return IsWinText(result, mode);
+    }
+
+    internal static bool IsWinText(string normalized, GameMode mode)
+    {
+        if (normalized.Contains("challengecomplete") || normalized.Contains("challengewon")
+            || normalized.Contains("挑战完成") || normalized.Contains("完成挑战") || normalized.Contains("挑战成功")
+            || normalized.Contains("挑戰完成") || normalized.Contains("完成挑戰") || normalized.Contains("挑戰成功"))
+            return true;
+        if (mode == GameMode.Classic)
+            return normalized.Contains("youwon") || normalized.Contains("puzzlecomplete")
+                || normalized.Contains("你赢了") || normalized.Contains("你贏了") || normalized.Contains("牌局完成");
+        if (normalized.Contains("挑战失败") || normalized.Contains("挑战未完成")
+            || normalized.Contains("挑戰失敗") || normalized.Contains("挑戰未完成")
+            || normalized.Contains("challengefailed") || normalized.Contains("challengenotcompleted"))
+            return false;
+        if (normalized.Contains("收集奖励") || normalized.Contains("收集獎勵") || normalized.Contains("collectreward"))
+            return true;
+        if (normalized.Contains("升级") && normalized.Contains("您达到了"))
+            return true;
+        return normalized.Contains("徽章")
+            && (normalized.Contains("获得") || normalized.Contains("赢取")
+                || normalized.Contains("铜奖") || normalized.Contains("银奖")
+                || normalized.Contains("金奖") || normalized.Contains("钻石")
+                || normalized.Contains("完美"));
     }
 
     private string ReadField(PixelImage image, double left, double right, int y, CancellationToken token, bool digitsOnly = false)

@@ -2604,7 +2604,73 @@ public sealed class GameTests
             using (var g = Graphics.FromImage(winBmp)) g.Clear(Color.FromArgb(20, 40, 70));
             var prevScore = new Hud(GameMode.ScoreAttack, null, null, 2000, 2000, 4500, new Rectangle(0, 195, w, 808), themeY);
             Assert.Null(reader.Read(new PixelImage(winBmp), GameMode.ScoreAttack, default, prevScore));
+
+            // GoldenTiles and MatchAttack must also return null on a blank/win screen even when previous.Target is non-null.
+            var prevGold = new Hud(GameMode.GoldenTiles, null, null, 1200, 1, 2, new Rectangle(0, 195, w, 808), themeY);
+            Assert.Null(reader.Read(new PixelImage(winBmp), GameMode.GoldenTiles, default, prevGold));
+            var prevMatch = new Hud(GameMode.MatchAttack, null, null, 1200, 30, 34, new Rectangle(0, 195, w, 808), themeY);
+            Assert.Null(reader.Read(new PixelImage(winBmp), GameMode.MatchAttack, default, prevMatch));
         }
+    }
+
+    [Theory]
+    [InlineData("challengecomplete", "GoldenTiles", true)]
+    [InlineData("challengewon", "MatchAttack", true)]
+    [InlineData("挑战完成", "DailyClassic", true)]
+    [InlineData("挑戰完成", "DailyClassic", true)]
+    [InlineData("挑战成功", "ScoreAttack", true)]
+    [InlineData("收集奖励", "GoldenTiles", true)]
+    [InlineData("收集獎勵", "GoldenTiles", true)]
+    [InlineData("升级您达到了12级", "GoldenTiles", true)]
+    [InlineData("真棒你已经赢取了银奖徽章", "DailyClassic", true)]
+    [InlineData("获得徽章", "LightningTiles", true)]
+    [InlineData("挑战失败收集奖励", "GoldenTiles", false)]
+    [InlineData("挑战未完成", "DailyClassic", false)]
+    [InlineData("挑戰未完成", "DailyClassic", false)]
+    [InlineData("youwon", "Classic", true)]
+    [InlineData("你贏了", "Classic", true)]
+    [InlineData("收集奖励", "Classic", false)]
+    [InlineData("升级您达到了12级", "Classic", false)]
+    public void HudReaderIsWinTextCoversDailyRewardsAndRejectsFailures(string normalized, string mode, bool expected)
+        => Assert.Equal(expected, HudReader.IsWinText(normalized, Enum.Parse<GameMode>(mode)));
+
+    [Fact]
+    public void GamePlayerIsGoalCompletionMoveDetectsAllDailyModes()
+    {
+        var rect = new Rectangle(0, 100, 1000, 600);
+        // GoldenTiles: completes by progress target, special move from target-1, or exact model reaching 0 gold left.
+        var goldLive = new Hud(GameMode.GoldenTiles, null, null, 1000, 1, 2, rect, 50);
+        Assert.False(GamePlayer.IsGoalCompletionMove(GameMode.GoldenTiles, goldLive, goldLive, false, 2, 40, 10, 144));
+        Assert.True(GamePlayer.IsGoalCompletionMove(GameMode.GoldenTiles, goldLive, goldLive with { Progress = 2 }, false, 2, 40, 10, 144));
+        Assert.True(GamePlayer.IsGoalCompletionMove(GameMode.GoldenTiles, goldLive, goldLive, true, 2, 40, 10, 144));
+        Assert.True(GamePlayer.IsGoalCompletionMove(GameMode.GoldenTiles, goldLive with { Progress = 0 }, goldLive with { Progress = 0 }, true, 0, 40, 10, 144));
+        Assert.False(GamePlayer.IsGoalCompletionMove(GameMode.GoldenTiles, goldLive with { Progress = 0 }, goldLive with { Progress = 0 }, true, -1, 40, 10, 144));
+
+        // MatchAttack: completes when next >= target or live >= target - 1.
+        var matchLive = new Hud(GameMode.MatchAttack, null, null, 500, 33, 34, rect, 50);
+        Assert.True(GamePlayer.IsGoalCompletionMove(GameMode.MatchAttack, matchLive, matchLive, false, -1, 20, 0, 0));
+        Assert.False(GamePlayer.IsGoalCompletionMove(GameMode.MatchAttack, matchLive with { Progress = 32 }, matchLive with { Progress = 32 }, false, -1, 20, 0, 0));
+        Assert.True(GamePlayer.IsGoalCompletionMove(GameMode.MatchAttack, matchLive with { Progress = 32 }, matchLive with { Progress = 34 }, false, -1, 20, 0, 0));
+
+        // ScoreAttack: completes when score >= target.
+        var scoreLive = new Hud(GameMode.ScoreAttack, null, null, 3900, 3900, 4000, rect, 50);
+        Assert.False(GamePlayer.IsGoalCompletionMove(GameMode.ScoreAttack, scoreLive, scoreLive, false, -1, 20, 0, 0));
+        Assert.True(GamePlayer.IsGoalCompletionMove(GameMode.ScoreAttack, scoreLive, scoreLive with { Score = 4000 }, false, -1, 20, 0, 0));
+
+        // LightningTiles: completes when last counter clears on a special move.
+        var ltLive = new Hud(GameMode.LightningTiles, null, null, 500, null, null, rect, 50)
+        {
+            Counters = [new LightningCounter(10, 5)]
+        };
+        var ltNext = ltLive with { Counters = [] };
+        Assert.True(GamePlayer.IsGoalCompletionMove(GameMode.LightningTiles, ltLive, ltNext, true, -1, 20, 0, 0));
+        Assert.False(GamePlayer.IsGoalCompletionMove(GameMode.LightningTiles, ltLive, ltNext, false, -1, 20, 0, 0));
+
+        // DailyClassic: completes at <= 2 visible faces or when all model tiles removed.
+        var dc = new Hud(GameMode.DailyClassic, null, null, 500, null, null, rect, 50);
+        Assert.True(GamePlayer.IsGoalCompletionMove(GameMode.DailyClassic, dc, dc, false, -1, 2, 0, 0));
+        Assert.True(GamePlayer.IsGoalCompletionMove(GameMode.DailyClassic, dc, dc, false, -1, 10, 144, 144));
+        Assert.False(GamePlayer.IsGoalCompletionMove(GameMode.DailyClassic, dc, dc, false, -1, 10, 140, 144));
     }
 
     [Fact]
