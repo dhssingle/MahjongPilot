@@ -231,6 +231,93 @@ public sealed class PuzzleAndMcTests
         }
     }
 
+    [Fact]
+    public void OfflineDealSolverDetectsTransitiveCoverDeadlockAndForcesFreePair()
+    {
+        // Transitive cover self-lock: slot 0 (z=2) covers slot 1 (z=1) which covers slot 2 (z=0),
+        // and slot 0's sole mate is slot 2.
+        var locked = new DailyChallengeDeal(
+            new DateOnly(2026, 4, 1), 0, "trans_lock", GameMode.DailyClassic, "easy",
+            0, 0, 0, 0, 10, 4, 3,
+            [
+                new DealTile(0, 2, 0, 2, 0, 0, FaceKind.Regular, "一条"),
+                new DealTile(1, 2, 0, 1, 1, 0, FaceKind.Regular, "一筒"),
+                new DealTile(2, 2, 0, 0, 0, 0, FaceKind.Regular, "一条"),
+                new DealTile(3, 6, 0, 0, 1, 0, FaceKind.Regular, "一筒")
+            ]);
+        var lockedModel = new KnownBoardModel();
+        lockedModel.SeedFromDailyDeal(locked, projection: null, Rectangle.Empty);
+        OfflinePlan? deadPlan = OfflineDealSolver.Solve(lockedModel, Mask192.Empty, GameMode.DailyClassic);
+        Assert.True(deadPlan is null || !deadPlan.FullClear);
+
+        // Forced free gold pair & mandatory-blocker deadlock in GoldenTiles:
+        var goldLocked = new DailyChallengeDeal(
+            new DateOnly(2026, 4, 1), 0, "gold_lock", GameMode.GoldenTiles, "easy",
+            1, 0, 0, 0, 10, 4, 3,
+            [
+                new DealTile(0, 2, 0, 2, 0, 0, FaceKind.Regular, "一条"),
+                new DealTile(1, 2, 0, 1, 0, 0, FaceKind.Regular, "一条"),
+                new DealTile(2, 2, 0, 0, 8, 0, FaceKind.Gold, null),
+                new DealTile(3, 6, 0, 0, 8, 0, FaceKind.Gold, null)
+            ]);
+        var goldModel = new KnownBoardModel();
+        goldModel.SeedFromDailyDeal(goldLocked, projection: null, Rectangle.Empty);
+        OfflinePlan? goldDead = OfflineDealSolver.Solve(goldModel, Mask192.Empty, GameMode.GoldenTiles, goldenRemainingPairs: 1);
+        Assert.True(goldDead is null || !goldDead.UnlockedAllDeadEnds);
+    }
+
+    [Fact]
+    public void LocalInstallSolvesAllApril2026AndProblemMay2026Deals()
+    {
+        if (!MonthlyChallengeArchive.TryGetMonth(2026, 4, out MonthlyChallengeMonth? apr) || apr is null)
+            return;
+
+        foreach (DailyChallengeDeal deal in apr.Deals)
+        {
+            var model = new KnownBoardModel();
+            model.SeedFromDailyDeal(deal, projection: null, Rectangle.Empty);
+            int? matchGoal = deal.Mode == GameMode.MatchAttack && deal.TargetMatches > 0 ? deal.TargetMatches : null;
+            int? goldGoal = deal.Mode == GameMode.GoldenTiles && deal.SpecialPairCount > 0 ? deal.SpecialPairCount : null;
+            OfflinePlan? plan = OfflineDealSolver.Solve(
+                model, Mask192.Empty, deal.Mode,
+                matchAttackRemainingPairs: matchGoal,
+                maxStates: 150_000,
+                maxMs: 800,
+                goldenRemainingPairs: goldGoal);
+            Assert.NotNull(plan);
+            bool won = deal.Mode switch
+            {
+                GameMode.DailyClassic => plan!.FullClear,
+                GameMode.GoldenTiles => plan!.UnlockedAllDeadEnds,
+                GameMode.LightningTiles => plan!.UnlockedAllDeadEnds,
+                GameMode.MatchAttack => plan!.FullClear || (matchGoal.HasValue && plan.Steps.Length >= matchGoal.Value),
+                GameMode.ScoreAttack => plan!.Steps.Length >= 10,
+                _ => plan!.FullClear
+            };
+            Assert.True(won, $"Failed {deal.Date:yyyy-MM-dd} {deal.Mode} ({deal.PuzzleKey}): steps={plan.Steps.Length}, must={plan.ClearedMustClearCount}/{plan.TotalMustClearCount}, states={plan.StatesExplored}");
+        }
+
+        if (MonthlyChallengeArchive.TryGetMonth(2026, 5, out MonthlyChallengeMonth? may) && may is not null)
+        {
+            foreach (DailyChallengeDeal deal in may.Deals.Where(d =>
+                (d.Date.Day == 7 && d.Mode == GameMode.GoldenTiles)
+                || (d.Date.Day == 11 && d.Mode == GameMode.LightningTiles)
+                || (d.Date.Day == 24 && d.Mode == GameMode.GoldenTiles)))
+            {
+                var model = new KnownBoardModel();
+                model.SeedFromDailyDeal(deal, projection: null, Rectangle.Empty);
+                int? goldGoal = deal.Mode == GameMode.GoldenTiles && deal.SpecialPairCount > 0 ? deal.SpecialPairCount : null;
+                OfflinePlan? plan = OfflineDealSolver.Solve(
+                    model, Mask192.Empty, deal.Mode,
+                    maxStates: 150_000,
+                    maxMs: 800,
+                    goldenRemainingPairs: goldGoal);
+                Assert.NotNull(plan);
+                Assert.True(plan!.UnlockedAllDeadEnds, $"Failed {deal.Date:yyyy-MM-dd} {deal.Mode} ({deal.PuzzleKey}): steps={plan.Steps.Length}, must={plan.ClearedMustClearCount}/{plan.TotalMustClearCount}, states={plan.StatesExplored}");
+            }
+        }
+    }
+
     private static byte[] BuildSyntheticPuzzle(
         string difficulty, int orderId, string preview, string title,
         byte w, byte h, byte z, (byte X, byte Y, byte Z, byte F)[] slots)
