@@ -41,7 +41,16 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
     private int offlinePlanStep;
     private bool modelDirty;
     private int offlineResolves;
+    private int fastLaneStreak;
     private readonly HashSet<(int, int)> blockedOfflineRootPairs = [];
+
+    internal static bool CanUseMcFastLane(bool isFullDealSeeded, bool hasProjection,
+        OfflinePlan? plan, int planStep, bool nearEnd, int streak)
+        => isFullDealSeeded && hasProjection && plan is not null
+            && (plan.FullClear || plan.UnlockedAllDeadEnds)
+            && planStep < plan.Steps.Length
+            && !nearEnd
+            && streak < 12;
 
     public int AppliedMoves => applied;
     public int UndonePairs { get; private set; }
@@ -99,6 +108,9 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
             StateKey = currentStateKey,
             BoardArea = state.Hud.Board
         });
+        deadEndMemory.DeferPersistence = true;
+        try
+        {
         while (history.TryPeek(out var branch))
         {
             try
@@ -463,6 +475,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                     continue;
                 }
                 state = ReadBoard(resetImage, resetHud);
+                fastLaneStreak = 0;
                 branch.Refresh(state.Moves);
                 Console.Error.WriteLine($"Skipped unchanged pair {DescribeMove(move)}.");
             }
@@ -489,6 +502,12 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
 
         }
         return HoldForReview(state, "No solution was found in the explored moves.", history);
+        }
+        finally
+        {
+            deadEndMemory.DeferPersistence = false;
+            deadEndMemory.Flush();
+        }
     }
 
     private bool CanRecoverClassic(GameMode mode)
@@ -751,7 +770,6 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
         EvictRejectedNear(move.A, move.B, state.Board.TileWidth);
         Console.Error.WriteLine($"Move {applied}: {DescribeMove(move)}");
         bool fastTimed = Timed(live.Mode);
-        var settledImage = alreadySettled ? after : WaitForSettledBoard(after, live.Board, fastTimed);
         bool lastDailyPair = next.Mode == GameMode.DailyClassic
             && (state.Board.Faces.Length <= 2
                 || (boardTracker is { Model.HasExactTopology: true }
@@ -764,6 +782,49 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
             || (next.Mode == GameMode.ScoreAttack && next.Target > 0 && next.Score >= next.Target - 400)
             || (next.Mode == GameMode.MatchAttack && next.Target > 0 && next.Progress >= next.Target - 1)
             || (next.Mode == GameMode.LightningTiles && live.Counters.Length <= 1);
+
+        if (!alreadySettled && CanUseMcFastLane(deadEndMemory.BoardModel.IsFullDealSeeded,
+            lockedProjection is { TileWidth: > 0 }, activeOfflinePlan, offlinePlanStep, nearEnd, fastLaneStreak))
+        {
+            var (npa, npb) = activeOfflinePlan!.Steps[offlinePlanStep];
+            if (TrySynthesizeMcMove(npa, npb, state.Board, next, after) is { } nextMove)
+            {
+                PixelImage fastPrev = after;
+                PixelImage fastImg = after;
+                for (int fi = 0; fi < 4; fi++)
+                {
+                    WaitMs(30);
+                    using var shot = desktop.Capture(window);
+                    fastImg = new PixelImage(shot);
+                    bool targetsSettled = FaceChange(fastPrev, fastImg, nextMove.First) <= 10
+                        && FaceChange(fastPrev, fastImg, nextMove.Second) <= 10;
+                    fastPrev = fastImg;
+                    if (targetsSettled) break;
+                }
+                var fastHud = HudStripChanged(after, fastImg, live.Board)
+                    ? (hudReader.Read(fastImg, next.Mode, token, next) ?? next)
+                    : next;
+                if (fastHud.ReachedGoal == true && ConfirmGoalWin(fastHud, fastImg))
+                {
+                    Console.Error.WriteLine($"Game completed after {applied} verified moves.");
+                    return true;
+                }
+                ulong fastHash = NextStateHash(branch, move, out bool fastCanonical);
+                fastLaneStreak++;
+                state = new State(fastImg, fastHud, state.Board, [nextMove]);
+                history.Push(new Branch(fastHud, [nextMove], branch.TileWidth)
+                {
+                    StateKey = currentStateKey,
+                    BoardArea = fastHud.Board,
+                    StateHash = fastHash,
+                    HasCanonicalHash = fastCanonical
+                });
+                return false;
+            }
+        }
+
+        fastLaneStreak = 0;
+        var settledImage = alreadySettled ? after : WaitForSettledBoard(after, live.Board, fastTimed);
         var settledHud = !alreadySettled && (nearEnd || HudStripChanged(after, settledImage, live.Board))
             ? hudReader.Read(settledImage, next.Mode, token, next)
             : next;

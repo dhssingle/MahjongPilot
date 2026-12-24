@@ -42,6 +42,8 @@ internal sealed class DeadEndMemory
     private readonly HashSet<string> confirmedEdges = [];
     private readonly HashSet<string> exhaustedStates = [];
     private readonly Dictionary<string, string[]> stateCandidates = [];
+    private bool dirty;
+    public bool DeferPersistence { get; set; }
     public KnownBoardModel BoardModel { get; } = new();
 
     internal DeadEndMemory(string? persistencePath = null, Action<string>? logger = null,
@@ -71,10 +73,23 @@ internal sealed class DeadEndMemory
 
     internal void Save() => Persist();
 
+    internal void Flush()
+    {
+        if (!dirty) return;
+        dirty = false;
+        Persist();
+    }
+
+    private void MarkDirtyOrPersist()
+    {
+        if (DeferPersistence) dirty = true;
+        else Persist();
+    }
+
     internal void MarkStateExhausted(string? stateKey)
     {
         if (string.IsNullOrEmpty(stateKey)) return;
-        if (exhaustedStates.Add(stateKey)) Persist();
+        if (exhaustedStates.Add(stateKey)) MarkDirtyOrPersist();
     }
 
     internal bool IsStateExhausted(string? stateKey)
@@ -91,7 +106,7 @@ internal sealed class DeadEndMemory
     internal string ObserveState(BoardView board, Rectangle boardArea, GameMode mode)
     {
         string key = StateKey(board, boardArea, mode);
-        if (observedStates.Add(key)) Persist();
+        if (observedStates.Add(key)) MarkDirtyOrPersist();
         return key;
     }
 
@@ -109,7 +124,7 @@ internal sealed class DeadEndMemory
         {
             changed = failedEdges.Add(edge) | confirmedEdges.Remove(edge);
         }
-        if (changed) Persist();
+        if (changed) MarkDirtyOrPersist();
     }
 
     internal Move[] OrderRecordedRoutes(string stateKey, Move[] moves, BoardView board,
@@ -141,7 +156,7 @@ internal sealed class DeadEndMemory
             && existing.SequenceEqual(next, StringComparer.Ordinal))
             return;
         stateCandidates[stateKey] = next;
-        Persist();
+        MarkDirtyOrPersist();
     }
 
     private sealed record Persisted(
@@ -182,6 +197,7 @@ internal sealed class DeadEndMemory
 
     private void Persist()
     {
+        dirty = false;
         if (persistencePath is null) return;
         string fullPath = Path.GetFullPath(persistencePath);
         object localLock = PersistenceLocks.GetOrAdd(fullPath, static _ => new object());
@@ -595,7 +611,7 @@ internal sealed class DeadEndMemory
         string[] route = edges.Where(edge => !string.IsNullOrWhiteSpace(edge)).ToArray();
         if (route.SequenceEqual(searchRoute, StringComparer.Ordinal)) return;
         searchRoute = route;
-        Persist();
+        MarkDirtyOrPersist();
     }
 
     internal string EdgeKeyFor(string stateKey, Move move, int tileWidth,

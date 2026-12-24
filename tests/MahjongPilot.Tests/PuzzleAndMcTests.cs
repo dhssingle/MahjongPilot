@@ -346,6 +346,41 @@ public sealed class PuzzleAndMcTests
         Assert.True(plan!.StatesExplored < 500, $"Expected early exit <500 states, got {plan.StatesExplored}");
     }
 
+    [Fact]
+    public void DeadEndMemoryDeferPersistenceWritesOnlyOnFlush()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), $"mahjong-defer-{Guid.NewGuid():N}");
+        string path = Path.Combine(dir, "route.json");
+        try
+        {
+            var memory = new DeadEndMemory(path) { DeferPersistence = true };
+            var face = new Face(new Rectangle(100, 100, 60, 80), FaceKind.Regular, true, [], 190) { Name = "一筒", NameScore = 0.9f };
+            var board = new BoardView(Theme.Tranquility, [face], 60);
+            memory.ObserveState(board, new Rectangle(0, 0, 800, 600), GameMode.DailyClassic);
+            Assert.False(File.Exists(path));
+            memory.Flush();
+            Assert.True(File.Exists(path));
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void CanUseMcFastLaneRequiresSeededWinningPlanAndRespectsGuards()
+    {
+        var winPlan = new OfflinePlan([(0, 1), (2, 3)], FullClear: true, UnlockedAllDeadEnds: false, 0, 0, 2, 1);
+        var partialPlan = new OfflinePlan([(0, 1)], FullClear: false, UnlockedAllDeadEnds: false, 0, 0, 2, 1);
+        Assert.True(GamePlayer.CanUseMcFastLane(true, true, winPlan, 0, nearEnd: false, streak: 0));
+        Assert.False(GamePlayer.CanUseMcFastLane(false, true, winPlan, 0, nearEnd: false, streak: 0));
+        Assert.False(GamePlayer.CanUseMcFastLane(true, false, winPlan, 0, nearEnd: false, streak: 0));
+        Assert.False(GamePlayer.CanUseMcFastLane(true, true, partialPlan, 0, nearEnd: false, streak: 0));
+        Assert.False(GamePlayer.CanUseMcFastLane(true, true, winPlan, 2, nearEnd: false, streak: 0));
+        Assert.False(GamePlayer.CanUseMcFastLane(true, true, winPlan, 0, nearEnd: true, streak: 0));
+        Assert.False(GamePlayer.CanUseMcFastLane(true, true, winPlan, 0, nearEnd: false, streak: 12));
+    }
+
     private static byte[] BuildSyntheticPuzzle(
         string difficulty, int orderId, string preview, string title,
         byte w, byte h, byte z, (byte X, byte Y, byte Z, byte F)[] slots)
