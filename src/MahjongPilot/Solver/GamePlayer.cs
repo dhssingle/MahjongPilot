@@ -1383,7 +1383,10 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                 maxMs,
                 goldenRemaining,
                 hud.Mode == GameMode.ScoreAttack ? lastScoreSuit : MovePlanner.SuitGroup.Unknown,
-                hud.Mode == GameMode.ScoreAttack ? scoreStreak : 0);
+                hud.Mode == GameMode.ScoreAttack ? scoreStreak : 0,
+                hud.Mode == GameMode.ScoreAttack && hud.Target is > 0
+                    ? Math.Max(1, hud.Target.Value - hud.Score.GetValueOrDefault())
+                    : null);
             offlineResolves++;
             offlinePlanStep = 0;
             modelDirty = false;

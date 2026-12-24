@@ -318,6 +318,34 @@ public sealed class PuzzleAndMcTests
         }
     }
 
+    [Fact]
+    public void OfflineDealSolverExitsEarlyWhenScoreAttackTargetReached()
+    {
+        // 12 matching bamboo pairs (24 tiles): streak quickly exceeds a modest target score.
+        var tiles = new DealTile[24];
+        for (int i = 0; i < 24; i++)
+            tiles[i] = new DealTile(i, (i % 12) * 2, (i / 12) * 2, 0, 0, (byte)(i % 9), FaceKind.Regular, $"{new[] { "一", "二", "三", "四", "五", "六", "七", "八", "九" }[i % 9]}条");
+        // Guarantee identical pairs side-by-side at ranks 0..5.
+        for (int p = 0; p < 12; p++)
+        {
+            string name = $"{new[] { "一", "二", "三", "四", "五", "六", "七", "八", "九" }[p % 6]}条";
+            tiles[p * 2] = new DealTile(p * 2, (p % 6) * 2, (p / 6) * 2, 0, 0, (byte)(p % 6), FaceKind.Regular, name);
+            tiles[p * 2 + 1] = new DealTile(p * 2 + 1, (p % 6) * 2, (p / 6) * 2, 1, 0, (byte)(p % 6), FaceKind.Regular, name);
+        }
+        var deal = new DailyChallengeDeal(
+            new DateOnly(2026, 4, 1), 0, "score_fast", GameMode.ScoreAttack, "easy",
+            0, 180, 1000, 0, 14, 6, 2, tiles);
+        var model = new KnownBoardModel();
+        model.SeedFromDailyDeal(deal, projection: null, Rectangle.Empty);
+
+        OfflinePlan? plan = OfflineDealSolver.Solve(
+            model, Mask192.Empty, GameMode.ScoreAttack,
+            maxStates: 50_000, maxMs: 500,
+            scoreAttackTargetScore: 1000);
+        Assert.NotNull(plan);
+        Assert.True(plan!.StatesExplored < 500, $"Expected early exit <500 states, got {plan.StatesExplored}");
+    }
+
     private static byte[] BuildSyntheticPuzzle(
         string difficulty, int orderId, string preview, string title,
         byte w, byte h, byte z, (byte X, byte Y, byte Z, byte F)[] slots)

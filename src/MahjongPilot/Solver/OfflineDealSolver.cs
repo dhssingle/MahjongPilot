@@ -89,7 +89,8 @@ internal static class OfflineDealSolver
         int maxMs = 600,
         int? goldenRemainingPairs = null,
         MovePlanner.SuitGroup initialScoreSuit = MovePlanner.SuitGroup.Unknown,
-        int initialScoreStreak = 0)
+        int initialScoreStreak = 0,
+        int? scoreAttackTargetScore = null)
     {
         int n = Math.Min(192, model.Tiles.Count);
         if (n < 2) return null;
@@ -363,6 +364,10 @@ internal static class OfflineDealSolver
 
         int maxDepth = Math.Min(96, aliveTotal / 2);
         int maxClearableTotal = aliveTotal - oddGroups;
+        var movePool = new List<(int A, int B, int Score)>[maxDepth + 1];
+        int scoreExitThreshold = isScoreAttack && scoreAttackTargetScore is > 0
+            ? scoreAttackTargetScore.Value + 400
+            : int.MaxValue;
 
         ulong startHash = 0;
         ForEachBit(initialRemoved, i => startHash ^= zobrist[i]);
@@ -422,6 +427,11 @@ internal static class OfflineDealSolver
                 }
             }
 
+            if (isScoreAttack && chainScore >= scoreExitThreshold)
+            {
+                stopSearch = true;
+                return true;
+            }
             if (fullClear)
             {
                 if (!isScoreAttack)
@@ -448,7 +458,8 @@ internal static class OfflineDealSolver
             }
 
             // Generate all legal free moves at this state (with forced-move reduction when non-ScoreAttack).
-            var moves = GenerateAllLegalMoves(removed, depth, curSuit);
+            var moves = movePool[depth] ??= new List<(int A, int B, int Score)>(32);
+            GenerateAllLegalMoves(removed, depth, curSuit, moves);
             if (moves.Count == 0)
             {
                 deadStates?.Add(hash);
@@ -687,9 +698,9 @@ internal static class OfflineDealSolver
             return new Mask192(f0, f1, f2);
         }
 
-        List<(int A, int B, int Score)> GenerateAllLegalMoves(Mask192 removed, int depth, MovePlanner.SuitGroup curSuit)
+        List<(int A, int B, int Score)> GenerateAllLegalMoves(Mask192 removed, int depth, MovePlanner.SuitGroup curSuit, List<(int A, int B, int Score)> moves)
         {
-            var moves = new List<(int A, int B, int Score)>();
+            moves.Clear();
             Mask192 alive = allMask.AndNot(removed);
             Mask192 free = ComputeFreeMask(removed);
             Mask192 aliveMust = mustClearMask.And(alive);

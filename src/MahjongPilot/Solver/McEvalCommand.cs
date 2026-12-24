@@ -324,7 +324,8 @@ internal static class McEvalCommand
                     token: token,
                     maxStates: 120_000,
                     maxMs: 400,
-                    goldenRemainingPairs: goldGoal);
+                    goldenRemainingPairs: goldGoal,
+                    scoreAttackTargetScore: deal.Mode == GameMode.ScoreAttack && deal.TargetScore > 0 ? deal.TargetScore : null);
 
                 if (plan is not null)
                 {
@@ -336,7 +337,9 @@ internal static class McEvalCommand
                         GameMode.GoldenTiles => plan.UnlockedAllDeadEnds,
                         GameMode.LightningTiles => plan.UnlockedAllDeadEnds,
                         GameMode.MatchAttack => plan.FullClear || (matchGoal.HasValue && plan.Steps.Length >= matchGoal.Value),
-                        GameMode.ScoreAttack => plan.Steps.Length >= 10,
+                        GameMode.ScoreAttack => deal.TargetScore > 0
+                            ? EstimateScoreAttackChain(deal, plan.Steps) >= deal.TargetScore
+                            : plan.Steps.Length >= 10,
                         _ => plan.FullClear
                     };
                     if (won) solvedFull++;
@@ -441,5 +444,30 @@ internal static class McEvalCommand
                 _ => false
             };
         }
+    }
+
+    private static int EstimateScoreAttackChain(DailyChallengeDeal deal, (int FirstId, int SecondId)[] steps)
+    {
+        var curSuit = MovePlanner.SuitGroup.Unknown;
+        int streak = 0, total = 0;
+        foreach (var (a, b) in steps)
+        {
+            if ((uint)a >= (uint)deal.Tiles.Length || (uint)b >= (uint)deal.Tiles.Length) continue;
+            DealTile ta = deal.Tiles[a], tb = deal.Tiles[b];
+            MovePlanner.SuitGroup sa = MovePlanner.ClassifySuitByName(ta.Name, ta.Kind);
+            if (sa == MovePlanner.SuitGroup.Unknown) sa = MovePlanner.ClassifySuitByName(tb.Name, tb.Kind);
+            if (sa == MovePlanner.SuitGroup.Unknown)
+            {
+                streak = 0;
+                total += 80;
+            }
+            else
+            {
+                streak = sa == curSuit ? streak + 1 : 1;
+                curSuit = sa;
+                total += 100 + Math.Min(streak - 1, 7) * 150;
+            }
+        }
+        return total;
     }
 }
