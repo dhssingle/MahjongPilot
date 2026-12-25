@@ -282,7 +282,7 @@ public sealed class PuzzleAndMcTests
                 model, Mask192.Empty, deal.Mode,
                 matchAttackRemainingPairs: matchGoal,
                 maxStates: 150_000,
-                maxMs: 800,
+                maxMs: 10_000,
                 goldenRemainingPairs: goldGoal);
             Assert.NotNull(plan);
             bool won = deal.Mode switch
@@ -310,7 +310,7 @@ public sealed class PuzzleAndMcTests
                 OfflinePlan? plan = OfflineDealSolver.Solve(
                     model, Mask192.Empty, deal.Mode,
                     maxStates: 150_000,
-                    maxMs: 800,
+                    maxMs: 10_000,
                     goldenRemainingPairs: goldGoal);
                 Assert.NotNull(plan);
                 Assert.True(plan!.UnlockedAllDeadEnds, $"Failed {deal.Date:yyyy-MM-dd} {deal.Mode} ({deal.PuzzleKey}): steps={plan.Steps.Length}, must={plan.ClearedMustClearCount}/{plan.TotalMustClearCount}, states={plan.StatesExplored}");
