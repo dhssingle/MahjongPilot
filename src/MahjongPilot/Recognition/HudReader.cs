@@ -49,13 +49,34 @@ internal sealed partial class HudReader
         string objective = previous is null ? text.Read(image, footer, token) : "";
         GameMode inferred = previous?.Mode ?? DailyBanner(image, bottom - w / 110);
         if (inferred == GameMode.Auto) inferred = InferDaily(objective);
+        if (previous is null && (inferred == GameMode.Auto
+            || ((requested == GameMode.ScoreAttack || inferred == GameMode.ScoreAttack) && ParseScoreGoal(objective) is null or < 500)))
+        {
+            var aboveAd = Rectangle.FromLTRB(0, Math.Max(0, bottom - w * 13 / 100), w * 7 / 10, Math.Max(0, bottom - w / 22));
+            string extraObjective = text.Read(image, aboveAd, token);
+            if (!string.IsNullOrWhiteSpace(extraObjective))
+            {
+                objective = string.IsNullOrWhiteSpace(objective) ? extraObjective : $"{objective} {extraObjective}";
+                if (inferred == GameMode.Auto) inferred = InferDaily(objective);
+            }
+            if ((requested == GameMode.ScoreAttack || inferred == GameMode.ScoreAttack)
+                && ParseScoreGoal(objective) is null or < 500)
+            {
+                string brightObjective = text.ReadBrightText(image, aboveAd, token);
+                if (!string.IsNullOrWhiteSpace(brightObjective))
+                {
+                    objective = string.IsNullOrWhiteSpace(objective) ? brightObjective : $"{objective} {brightObjective}";
+                    if (inferred == GameMode.Auto) inferred = InferDaily(objective);
+                }
+            }
+        }
         GameMode mode = requested == GameMode.Auto ? inferred : requested;
         if (mode is GameMode.Auto or GameMode.Classic || (inferred != GameMode.Auto && inferred != mode)) return null;
 
         int themeY = previous?.ThemeSampleY ?? (ToolbarTop(image) + w * 29 / 1000);
         int stripY = themeY + w * 46 / 1000;
-        if (mode == GameMode.ScoreAttack && !HasDailyScorePanel(image, stripY)) return null;
-        bool dailyClassicPanel = mode == GameMode.DailyClassic && HasDailyScorePanel(image, stripY);
+        bool dailyScorePanel = mode is GameMode.DailyClassic or GameMode.ScoreAttack && HasDailyScorePanel(image, stripY);
+        if (mode == GameMode.ScoreAttack && !dailyScorePanel) return null;
 
         LightningCounter[] counters = mode == GameMode.LightningTiles
             ? LightningReader.ReadCounters(image, stripY + w / 100, text, token) : [];
@@ -95,6 +116,8 @@ internal sealed partial class HudReader
         {
             progressText = ReadScoreProgress(image, stripY + w / 290, stripY, previous?.Target, token);
             (value, target) = ReadProgress(progressText);
+            target ??= ParseTargetAfterSlash(progressText);
+            if (target is < 100) { target = null; value = null; }
         }
 
         int? score = null;
@@ -115,7 +138,7 @@ internal sealed partial class HudReader
             int scoreY = mode == GameMode.DailyClassic ? stripY + w / 290 : stripY;
             bool allowFastScore = mode switch
             {
-                GameMode.DailyClassic => dailyClassicPanel,
+                GameMode.DailyClassic => dailyScorePanel,
                 GameMode.LightningTiles => counters.Length > 0,
                 _ => true
             };
@@ -134,10 +157,10 @@ internal sealed partial class HudReader
             (value, target) = ApplyMatchGoal(objective, value, target);
         if (mode == GameMode.ScoreAttack && previous?.Target is null)
         {
-            string goalText = objective.Replace(",", "").Replace("，", "");
+            string goalText = CleanScoreGoalText(objective);
             Match goal = ScoreGoal().Match(Normalize(goalText).Replace('乙', '2'));
-            if (goal.Success && ParseNumber(goal.Groups[1].Value) is > 0 and var goalScore
-                && (target is null || (goalScore >= 500 && goalScore > target)))
+            if (goal.Success && ParseNumber(goal.Groups[1].Value) is >= 500 and var goalScore
+                && (target is null || goalScore > target))
             {
                 if (target != goalScore) value = null;
                 target = goalScore;
@@ -169,9 +192,16 @@ internal sealed partial class HudReader
         {
             if (value is { } points && target is > 0 && !ScoreMatchesFill(image, stripY, points, target.Value))
                 value = null;
+            if (value is null && target is >= 100 && ReadScoreFill(image, stripY, target.Value) is { } filled)
+            {
+                value = previous?.Score is { } prevScore && filled < prevScore
+                    && prevScore - filled <= Math.Max(120, target.Value / 18)
+                    ? prevScore
+                    : filled;
+            }
             score = value;
         }
-        if (score is null && value is null && !observedTarget && counters.Length == 0 && !dailyClassicPanel) return null;
+        if (score is null && value is null && !observedTarget && counters.Length == 0 && !dailyScorePanel) return null;
 
         return new Hud(mode, null, null, score, value, target ?? previous?.Target,
             Rectangle.FromLTRB(0, stripY + w * 29 / 1000, w, bottom - w / 30), themeY) { Counters = counters };
@@ -186,29 +216,67 @@ internal sealed partial class HudReader
     {
         int x = image.Width / 2;
         int headingY = image.Height * 42 / 100;
-        int cardY = headingY + image.Height / 10;
-        if ((uint)x >= (uint)image.Width || (uint)headingY >= (uint)image.Height || (uint)cardY >= (uint)image.Height)
+        if ((uint)x >= (uint)image.Width || (uint)headingY >= (uint)image.Height)
             return false;
         Rgb heading = image[x, headingY];
-        Rgb card = image[x, cardY];
         bool white = heading.Red > 220 && heading.Green > 220 && heading.Blue > 220;
-        bool teal = card.Green > 110 && card.Blue > 100 && card.Red < 100 && card.Green > card.Red + 30;
-        return white && teal;
+        return white && HasTealModalPanel(image);
     }
 
     // The dead-end card, or the lightning explosion card. Pixel check avoids OCR on every move.
     internal static bool LooksLikeNoMovesPanel(PixelImage image)
     {
         if (LooksLikeDeadEndCard(image)) return true;
+        if (!HasDarkOrTealModalBackdrop(image)) return false;
         // 「闪电手牌即将爆炸」is a translucent card: the heading is not solid white, but the
         // continue button is warm and the end button is teal.
         int buttonY = image.Height * 62 / 100;
         if ((uint)buttonY >= (uint)image.Height) return false;
         Rgb resume = image[image.Width * 38 / 100, buttonY];
         Rgb end = image[image.Width * 62 / 100, buttonY];
-        bool warmButton = resume.Red > 160 && resume.Green > 140 && resume.Blue > 90 && resume.Red + 40 > resume.Blue;
-        bool endButton = end.Green > 90 && end.Blue > 80 && end.Red < 80 && end.Green > end.Red + 30;
+        bool warmButton = resume.Red > 160 && resume.Green > 140 && resume.Blue > 90
+            && resume.Red < 245 && resume.Red >= resume.Blue + 12;
+        bool endButton = end.Green > 90 && end.Blue > 80 && end.Red < 80
+            && end.Green > end.Red + 30 && end.Blue - end.Green <= 20;
         return warmButton && endButton;
+    }
+
+    private static bool IsModalTeal(Rgb p)
+        => p.Green > 110 && p.Blue > 95 && p.Red < 85 && p.Green - p.Red >= 45 && p.Blue - p.Green <= 20;
+
+    private static bool HasTealModalPanel(PixelImage image)
+    {
+        int w = image.Width, h = image.Height;
+        if (w <= 0 || h <= 0) return false;
+        int cx = w * 50 / 100, cy = h * 52 / 100;
+        if ((uint)cx >= (uint)w || (uint)cy >= (uint)h || !IsModalTeal(image[cx, cy]))
+            return false;
+        int hits = 1;
+        ReadOnlySpan<(int X, int Y)> points = [(20, 36), (50, 36), (80, 36), (20, 68), (80, 68)];
+        foreach (var (px, py) in points)
+        {
+            int x = w * px / 100, y = h * py / 100;
+            if ((uint)x < (uint)w && (uint)y < (uint)h && IsModalTeal(image[x, y]))
+                hits++;
+        }
+        return hits >= 5;
+    }
+
+    private static bool HasDarkOrTealModalBackdrop(PixelImage image)
+    {
+        int w = image.Width, h = image.Height;
+        if (w <= 0 || h <= 0) return false;
+        int hits = 0;
+        ReadOnlySpan<(int X, int Y)> corners = [(20, 36), (80, 36), (20, 68), (80, 68)];
+        foreach (var (px, py) in corners)
+        {
+            int x = w * px / 100, y = h * py / 100;
+            if ((uint)x >= (uint)w || (uint)y >= (uint)h) continue;
+            Rgb p = image[x, y];
+            if (p.Green >= 60 && p.Blue >= 60 && p.Red < 85 && p.Green - p.Red >= 30 && p.Blue - p.Green <= 20)
+                hits++;
+        }
+        return hits >= 3;
     }
 
     public NoMovesDialog ReadNoMovesDialog(PixelImage image, CancellationToken token)
@@ -309,8 +377,24 @@ internal sealed partial class HudReader
     private string ReadScoreProgress(PixelImage image, int y, int stripY, int? expectedTarget, CancellationToken token)
     {
         var region = FieldBounds(image, .367, .489, y);
+        if (expectedTarget is { } expTargetMid)
+        {
+            string fastDigits = CounterDigits.ReadRatio(image, region);
+            var (fastV, fastT) = ReadProgress(fastDigits);
+            if (fastV is >= 0 && fastV <= expTargetMid * 2
+                && (fastT is null || fastT == expTargetMid)
+                && ScoreMatchesFill(image, stripY, fastV.Value, expTargetMid))
+                return $"{fastV.Value}/{expTargetMid}";
+
+            // Mid-bar (4%..86%): the glowing bar edge often obscures OCR digits; skip 3x WinRT OCR
+            // and let HudReader.Read estimate score directly from ReadScoreFill (<0.1ms).
+            if (MeasureScoreFill(image, stripY) is >= 0.04 and < 0.86)
+                return $"/{expTargetMid}";
+        }
+
         string ocr = text.ReadNumeric(image, region, token, neutralInk: true);
         var (_, ocrTarget) = ReadProgress(ocr);
+        ocrTarget ??= ParseTargetAfterSlash(ocr);
         if (ocrTarget >= 100 && (expectedTarget is null || ocrTarget == expectedTarget)) return ocr;
 
         int? ocrPartial = null;
@@ -320,14 +404,18 @@ internal sealed partial class HudReader
             && ScoreMatchesFill(image, stripY, ocrPartial.Value, expTarget))
             return $"{ocrPartial.Value}/{expTarget}";
 
-        string digits = CounterDigits.ReadRatio(image, region);
-        var (fastVal, fastTarget) = ReadProgress(digits);
-        if (fastTarget >= 100 && (expectedTarget is null || fastTarget == expectedTarget)
-            && (fastVal is null || ScoreMatchesFill(image, stripY, fastVal.Value, fastTarget.Value)))
-            return digits;
+        if (expectedTarget is null)
+        {
+            string digits = CounterDigits.ReadRatio(image, region);
+            var (fastVal, fastTarget) = ReadProgress(digits);
+            fastTarget ??= ParseTargetAfterSlash(digits);
+            if (fastTarget >= 100 && (fastVal is null || ScoreMatchesFill(image, stripY, fastVal.Value, fastTarget.Value)))
+                return digits;
+        }
 
         string rawNum = text.ReadNumeric(image, region, token, neutralInk: false);
         var (rawVal, rawTarget) = ReadProgress(rawNum);
+        rawTarget ??= ParseTargetAfterSlash(rawNum);
         int? resolvedTarget = expectedTarget ?? (rawTarget >= 100 ? rawTarget : null);
         if (resolvedTarget is { } tgt)
         {
@@ -336,6 +424,10 @@ internal sealed partial class HudReader
             if (rawVal is >= 0 && rawVal <= tgt * 2 && ScoreMatchesFill(image, stripY, rawVal.Value, tgt))
                 return $"{rawVal.Value}/{tgt}";
         }
+        if (rawTarget >= 100 && (expectedTarget is null || rawTarget == expectedTarget))
+            return rawVal is >= 0 && ScoreMatchesFill(image, stripY, rawVal.Value, rawTarget.Value)
+                ? $"{rawVal.Value}/{rawTarget.Value}"
+                : $"/{rawTarget.Value}";
 
         string plain = text.Read(image, region, token);
         return plain.Length > 0 ? plain : ocr;
@@ -358,7 +450,7 @@ internal sealed partial class HudReader
         return count >= 3;
     }
 
-    private static bool ScoreMatchesFill(PixelImage image, int center, int points, int target)
+    private static double? MeasureScoreFill(PixelImage image, int center)
     {
         int w = image.Width, left = w * 365 / 1000, right = w * 489 / 1000;
         int end = left;
@@ -372,10 +464,18 @@ internal sealed partial class HudReader
             }
             if (red >= 3) end = x;
         }
-        if (end - left <= w / 220) return true;
-        double fill = (end - left) / (double)(right - left);
-        return Math.Abs(Math.Min(points / (double)target, 1) - fill) <= .045;
+        if (end - left <= w / 220) return null;
+        return (end - left) / (double)(right - left);
     }
+
+    private static int? ReadScoreFill(PixelImage image, int center, int target)
+        => target > 0 && MeasureScoreFill(image, center) is { } fill
+            ? Math.Clamp((int)Math.Round(target * fill), 1, target - 1)
+            : null;
+
+    private static bool ScoreMatchesFill(PixelImage image, int center, int points, int target)
+        => MeasureScoreFill(image, center) is not { } fill
+            || Math.Abs(Math.Min(points / (double)target, 1) - fill) <= .045;
 
     private static int? ReadProgressFill(PixelImage image, int center, int target)
     {
@@ -501,9 +601,26 @@ internal sealed partial class HudReader
         return ParseNumber(digits.ToString());
     }
 
+    private static string CleanScoreGoalText(string objective)
+        => objective.Replace(",", "").Replace("，", "").Replace(".", "").Replace(" ", "");
+
+    private static int? ParseScoreGoal(string objective)
+    {
+        Match goal = ScoreGoal().Match(Normalize(CleanScoreGoalText(objective)).Replace('乙', '2'));
+        return goal.Success ? ParseNumber(goal.Groups[1].Value) : null;
+    }
+
+    private static int? ParseTargetAfterSlash(string text)
+    {
+        int slash = text.IndexOfAny(['/', '／']);
+        if (slash < 0 || slash + 1 >= text.Length) return null;
+        Match m = GroupedNumber().Match(text[(slash + 1)..]);
+        return m.Success ? ParseNumber(m.Value) : null;
+    }
+
     private static int? ParseNumber(string input)
     {
-        string normalized = input.Trim().Replace(",", "").Replace("，", "").Replace("٬", "").Replace(" ", "").Replace('O', '0').Replace('o', '0');
+        string normalized = input.Trim().Replace(",", "").Replace("，", "").Replace("٬", "").Replace(".", "").Replace(" ", "").Replace('O', '0').Replace('o', '0');
         return int.TryParse(normalized, NumberStyles.None, CultureInfo.InvariantCulture, out int value) ? value : null;
     }
 
@@ -513,6 +630,9 @@ internal sealed partial class HudReader
     [GeneratedRegex(@"([0-9]+)(?:.{0,2}匹配|对|matches|pairs)")]
     private static partial Regex MatchGoal();
 
-    [GeneratedRegex(@"([0-9]+(?:[,，][0-9]{3})*)\s*[/／]\s*([0-9]+(?:[,，][0-9]{3})*)")]
+    [GeneratedRegex(@"([0-9]+(?:(?:[,，.]\s*|\s)[0-9]{3})*)\s*[/／]\s*([0-9]+(?:(?:[,，.]\s*|\s)[0-9]{3})*)")]
     private static partial Regex Ratio();
+
+    [GeneratedRegex(@"[0-9]+(?:(?:[,，.]\s*|\s)[0-9]{3})*")]
+    private static partial Regex GroupedNumber();
 }

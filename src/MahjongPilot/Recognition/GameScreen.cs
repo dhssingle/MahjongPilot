@@ -254,12 +254,14 @@ internal sealed class GameScreen(PixelImage image, TextWord[][] lines, GameTextR
     // 「继续游戏」on the no-matches card undoes the last pair. Leave through 「结束游戏」.
     public Rectangle? LeaveDeadEnd()
     {
+        if (HasLeavePrompt() || Locate("取消", Area(0.45, 0.45, 0.85, 0.80)) is not null) return null;
         if (BlockingPrompt != "没有更多的匹配" && !HudReader.LooksLikeDeadEndCard(Image)) return null;
         return EndGame() ?? Area(0.52, 0.58, 0.74, 0.68);
     }
 
     public bool HasLeavePrompt()
     {
+        if (BlockingPrompt == "离开挑战" || Contains("离开挑战", Area(0.15, 0.25, 0.85, 0.55))) return true;
         Rectangle notice = Area(0.22, 0.33, 0.82, 0.54);
         if (Contains("放弃当前", notice) || Contains("放弃目前", notice) || Contains("确定要这样做", notice)) return true;
         if (Reader is { } reader)
@@ -285,6 +287,7 @@ internal sealed class GameScreen(PixelImage image, TextWord[][] lines, GameTextR
         {
             Rectangle leftButton = Area(0.26, 0.56, 0.53, 0.70);
             if (Locate("确定", leftButton) is { } confirm) return confirm;
+            if (Locate("确定", area) is { } areaConfirm) return areaConfirm;
             Rgb fill = Image[Image.Width * 34 / 100, Image.Height * 63 / 100];
             Rgb cancel = Image[Image.Width * 62 / 100, Image.Height * 63 / 100];
             if (fill.Red > 165 && fill.Red - fill.Blue > 90 && cancel.Green - cancel.Red > 27)

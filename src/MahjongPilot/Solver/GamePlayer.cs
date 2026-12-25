@@ -42,15 +42,36 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
     private bool modelDirty;
     private int offlineResolves;
     private int fastLaneStreak;
+    private bool lastMoveWasFastLane;
     private readonly HashSet<(int, int)> blockedOfflineRootPairs = [];
 
     internal static bool CanUseMcFastLane(bool isFullDealSeeded, bool hasProjection,
-        OfflinePlan? plan, int planStep, bool nearEnd, int streak)
-        => isFullDealSeeded && hasProjection && plan is not null
+        OfflinePlan? plan, int planStep, bool nearEnd, int streak,
+        GameMode mode = GameMode.DailyClassic)
+        => mode != GameMode.LightningTiles
+            && isFullDealSeeded && hasProjection && plan is not null
             && (plan.FullClear || plan.UnlockedAllDeadEnds)
             && planStep < plan.Steps.Length
             && !nearEnd
             && streak < 12;
+
+    internal static (int MinX, int MaxX, int MinY, int MaxY)? GetActiveModelBounds(KnownBoardModel.RunTracker tracker)
+    {
+        int minX = int.MaxValue, maxX = int.MinValue, minY = int.MaxValue, maxY = int.MinValue;
+        bool any = false;
+        var tiles = tracker.Model.Tiles;
+        for (int i = 0; i < tiles.Count; i++)
+        {
+            KnownTile t = tiles[i];
+            if (tracker.RemovedIds.Contains(t.Id) || t.GridX is not { } gx || t.GridY is not { } gy) continue;
+            if (gx < minX) minX = gx;
+            if (gx > maxX) maxX = gx;
+            if (gy < minY) minY = gy;
+            if (gy > maxY) maxY = gy;
+            any = true;
+        }
+        return any ? (minX, maxX, minY, maxY) : null;
+    }
 
     public int AppliedMoves => applied;
     public int UndonePairs { get; private set; }
@@ -85,6 +106,11 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
         }
         if (hud is null)
             throw new HudNotFoundException();
+        if (hud.Mode == GameMode.ScoreAttack && mcDeal is { TargetScore: >= 500 } && hud.Target != mcDeal.TargetScore)
+        {
+            hud = hud with { Target = mcDeal.TargetScore };
+            hud = hudReader.Read(image, settings.Mode, token, hud) ?? hud;
+        }
         var state = ReadBoard(image, hud);
         if (settings.DryRun)
         {
@@ -260,6 +286,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                     WaitMs(150);
                     continue;
                 }
+                if (applied > 0) NeedsRetry = true;
                 return Stop("The HUD could not be verified before the planned move.");
             }
             if ((live is not { Mode: GameMode.Classic, Matches: > 0 } || HudReader.LooksLikeNoMovesPanel(before))
@@ -286,10 +313,12 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                         Console.Error.WriteLine($"Game completed after {applied} verified moves.");
                         return 0;
                     }
+                    if (applied > 0) NeedsRetry = true;
                     return Stop(!SameProgress(live, state.Hud)
                         ? "The HUD progress changed before the planned move."
                         : "The visible tiles changed before the planned move.");
                 }
+                lastMoveWasFastLane = false;
                 WaitMs(120);
                 using var refreshed = desktop.Capture(window);
                 var refreshedImage = new PixelImage(refreshed);
@@ -387,7 +416,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                     && UndoTray.ContainsPair(retryImage, live.Board, move, settings.Style);
                 if ((bothVanished || classicPairInTray) && currentHud is not null
                     && ((Accepted(live, currentHud) && (live.Remaining.HasValue || retryTrayChanged))
-                        || (live.Remaining is null && retryTrayChanged && UndoTray.ContainsPair(retryImage, live.Board, move, settings.Style))))
+                        || (live.Remaining is null && retryTrayChanged && (bothVanished || UndoTray.ContainsPair(retryImage, live.Board, move, settings.Style)))))
                 {
                     if (CommitConfirmedMove(move, live, currentHud, retryImage, branch, history, ref state, alreadySettled: true))
                     {
@@ -425,6 +454,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                             Console.Error.WriteLine($"Game completed after {applied} verified moves.");
                             return 0;
                         }
+                        if (applied > 0) NeedsRetry = true;
                         return Stop($"The game did not confirm the pair ({move.A.X},{move.A.Y}) + ({move.B.X},{move.B.Y}).");
                     }
                     if (currentHud is null && !stillPresent)
@@ -440,10 +470,13 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                             Console.Error.WriteLine("The game reported no more matches.");
                             return RestartInsteadOfUndo(state, "The game reported no more matches.");
                         }
+                        if (applied > 0) NeedsRetry = true;
                         return Stop($"The game did not confirm the pair ({move.A.X},{move.A.Y}) + ({move.B.X},{move.B.Y}).");
                     }
                     if (currentHud is null) currentHud = live;
                 }
+                bool wasFastLane = lastMoveWasFastLane;
+                lastMoveWasFastLane = false;
                 // A blocked gutter used to end the challenge. The pair is still on the board;
                 // drop the selection and let the planner try something else.
                 if (!ClearSelection(state))
@@ -476,11 +509,12 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                         Console.Error.WriteLine($"Game completed after {applied} verified moves.");
                         return 0;
                     }
+                    if (applied > 0) NeedsRetry = true;
                     return Stop("The board could not be verified after clearing the selection.");
                 }
                 if (resetHud is null) resetHud = currentHud ?? live;
                 bool trayQuiet = !UndoTray.Changed(before, resetImage, live.Board);
-                if (!hinted && (trayQuiet || resetCountUnchanged) && resetStillPresent)
+                if (!hinted && !wasFastLane && (trayQuiet || resetCountUnchanged) && resetStillPresent)
                 {
                     rejectedPairs[(move.A, move.B)] = branch.Before.Value;
                     RecordPendingOutcome(false);
@@ -493,6 +527,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                     Console.Error.WriteLine("Exhausted branch after repeated unconfirmed pair attempts.");
                     continue;
                 }
+                lockedProjection = null;
                 state = ReadBoard(resetImage, resetHud);
                 fastLaneStreak = 0;
                 branch.Refresh(state.Moves);
@@ -757,8 +792,10 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
         if (pendingCheckpointIndex == checkpointIndex)
             checkpointIndex++;
         pendingCheckpointIndex = -1;
+        bool boundsShrank = false;
         if (boardTracker is not null)
         {
+            var boundsBefore = boardTracker.Model.HasExactTopology ? GetActiveModelBounds(boardTracker) : null;
             if (activeOfflinePlan is not null && offlinePlanStep < activeOfflinePlan.Steps.Length
                 && boardTracker.TryResolveMoveIds(move, state.Board, state.Hud.Board, out int ma, out int mb))
             {
@@ -769,6 +806,13 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                     activeOfflinePlan = null;
             }
             boardTracker.RecordConfirmedMove(move, state.Board, state.Hud.Board);
+            var boundsAfter = boardTracker.Model.HasExactTopology ? GetActiveModelBounds(boardTracker) : null;
+            boundsShrank = boundsBefore.HasValue && boundsAfter.HasValue && boundsBefore.Value != boundsAfter.Value;
+            if (boundsShrank)
+            {
+                lockedProjection = null;
+                fastLaneStreak = 0;
+            }
             blockedOfflineRootPairs.Clear();
         }
         if (live.Mode == GameMode.ScoreAttack)
@@ -819,50 +863,65 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
             || next.Remaining is <= 4
             || (next.Mode == GameMode.GoldenTiles && (nextPlanStepIsGold || activeOfflinePlan is not { FullClear: true })
                 && ((next.Target > 0 && next.Progress >= next.Target - 1) || remainingModelGold is >= 0 and <= 2))
-            || (next.Mode == GameMode.ScoreAttack && next.Target > 0 && next.Score >= next.Target - 400)
+            || (next.Mode == GameMode.ScoreAttack && next.Target > 0 && next.Score >= next.Target - 500)
             || (next.Mode == GameMode.MatchAttack && next.Target > 0 && next.Progress >= next.Target - 1)
             || (next.Mode == GameMode.LightningTiles && live.Counters.Length <= 1);
 
         if (!alreadySettled && CanUseMcFastLane(deadEndMemory.BoardModel.IsFullDealSeeded,
-            lockedProjection is { TileWidth: > 0 }, activeOfflinePlan, offlinePlanStep, nearEnd, fastLaneStreak))
+            lockedProjection is { TileWidth: > 0 }, activeOfflinePlan, offlinePlanStep,
+            nearEnd || boundsShrank, fastLaneStreak, next.Mode))
         {
             var (npa, npb) = activeOfflinePlan!.Steps[offlinePlanStep];
             if (TrySynthesizeMcMove(npa, npb, state.Board, next, after) is { } nextMove)
             {
                 PixelImage fastPrev = after;
                 PixelImage fastImg = after;
+                bool fastAborted = false;
                 for (int fi = 0; fi < 4; fi++)
                 {
                     WaitMs(30);
                     using var shot = desktop.Capture(window);
                     fastImg = new PixelImage(shot);
+                    BoardGridDiff(after, fastImg, live.Board, out int fastStrongChanged, ignoreTrayCorner: true);
+                    if (fastStrongChanged >= 6)
+                    {
+                        fastAborted = true;
+                        lockedProjection = null;
+                        fastLaneStreak = 0;
+                        break;
+                    }
                     bool targetsSettled = FaceChange(fastPrev, fastImg, nextMove.First) <= 10
                         && FaceChange(fastPrev, fastImg, nextMove.Second) <= 10;
                     fastPrev = fastImg;
                     if (targetsSettled) break;
                 }
-                var fastHud = HudStripChanged(after, fastImg, live.Board)
-                    ? (hudReader.Read(fastImg, next.Mode, token, next) ?? next)
-                    : next;
-                if (fastHud.ReachedGoal == true && ConfirmGoalWin(fastHud, fastImg))
+                if (!fastAborted)
                 {
-                    Console.Error.WriteLine($"Game completed after {applied} verified moves.");
-                    return true;
+                    var fastHud = HudStripChanged(after, fastImg, live.Board)
+                        ? (hudReader.Read(fastImg, next.Mode, token, next) ?? next)
+                        : next;
+                    if (fastHud.ReachedGoal == true && ConfirmGoalWin(fastHud, fastImg))
+                    {
+                        Console.Error.WriteLine($"Game completed after {applied} verified moves.");
+                        return true;
+                    }
+                    ulong fastHash = NextStateHash(branch, move, out bool fastCanonical);
+                    fastLaneStreak++;
+                    lastMoveWasFastLane = true;
+                    state = new State(fastImg, fastHud, state.Board, [nextMove]);
+                    history.Push(new Branch(fastHud, [nextMove], branch.TileWidth)
+                    {
+                        StateKey = currentStateKey,
+                        BoardArea = fastHud.Board,
+                        StateHash = fastHash,
+                        HasCanonicalHash = fastCanonical
+                    });
+                    return false;
                 }
-                ulong fastHash = NextStateHash(branch, move, out bool fastCanonical);
-                fastLaneStreak++;
-                state = new State(fastImg, fastHud, state.Board, [nextMove]);
-                history.Push(new Branch(fastHud, [nextMove], branch.TileWidth)
-                {
-                    StateKey = currentStateKey,
-                    BoardArea = fastHud.Board,
-                    StateHash = fastHash,
-                    HasCanonicalHash = fastCanonical
-                });
-                return false;
             }
         }
 
+        lastMoveWasFastLane = false;
         fastLaneStreak = 0;
         var settledImage = alreadySettled ? after : WaitForSettledBoard(after, live.Board, fastTimed);
         var settledHud = !alreadySettled && (nearEnd || HudStripChanged(after, settledImage, live.Board))
@@ -1467,7 +1526,8 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
     private bool TryApplyOfflinePlan(PixelImage image, ref Move[] moves, BoardView board, Hud hud)
     {
         if (boardTracker is null) return false;
-        bool fullSeeded = deadEndMemory.BoardModel.IsFullDealSeeded;
+        if (mcDeal is null && deadEndMemory.BoardModel.IsFullDealSeeded) return false;
+        bool fullSeeded = mcDeal is not null && deadEndMemory.BoardModel.IsFullDealSeeded;
         if (moves.Length == 0 && !(fullSeeded && lockedProjection.HasValue)) return false;
         if (!deadEndMemory.BoardModel.HasTiles
             || (!fullSeeded
@@ -1573,16 +1633,47 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
             KnownTile t = deadEndMemory.BoardModel.Tiles[id];
             Face? existing = board.Faces.FirstOrDefault(f => f.SlotId == id);
             if (existing is not null)
+            {
+                if (existing.Kind == FaceKind.Lightning && existing.Lightning is null && hud.Counters.Length > 0)
+                {
+                    int exHue = t.LightningHue ?? LightningReader.FaceHue(image, existing.Bounds);
+                    LightningCounter? exCounter = exHue >= 0
+                        ? hud.Counters.FirstOrDefault(c => LightningReader.HueDistance(c.Hue, exHue) <= 28)
+                        : null;
+                    return existing with { Available = true, Lightning = exCounter };
+                }
                 return existing with { Available = true };
+            }
             if (lockedProjection is not { TileWidth: > 0 } proj || t.GridX is not { } gx || t.GridY is not { } gy || t.GridZ is not { } gz)
                 return null;
             Rectangle rect = proj.ProjectBounds(gx, gy, gz);
             if (!hud.Board.Contains(rect) || BoardReader.InControlArea(rect, hud.Board))
                 return null;
+            int litPixels = 0;
+            for (int gyi = 1; gyi <= 3; gyi++)
+            for (int gxi = 1; gxi <= 3; gxi++)
+            {
+                int px = rect.X + rect.Width * gxi / 4;
+                int py = rect.Y + rect.Height * gyi / 4;
+                if ((uint)px < (uint)image.Width && (uint)py < (uint)image.Height
+                    && image[px, py].Lightness >= 95)
+                    litPixels++;
+            }
+            if (litPixels < 3)
+                return null;
+            LightningCounter? counter = null;
+            if (t.Kind == FaceKind.Lightning && hud.Counters.Length > 0)
+            {
+                int hue = t.LightningHue ?? LightningReader.FaceHue(image, rect);
+                counter = hue >= 0
+                    ? hud.Counters.FirstOrDefault(c => LightningReader.HueDistance(c.Hue, hue) <= 28)
+                    : null;
+            }
             return new Face(rect, t.Kind, true, [], 180)
             {
                 Name = t.Name,
                 NameScore = t.NameScore,
+                Lightning = counter,
                 SlotId = id,
                 GridPos = (gx, gy, gz)
             };

@@ -444,7 +444,7 @@ internal sealed class BoardReader
 
         if (faces.Count < (order.Count <= 6 ? Math.Max(2, order.Count) : 4))
             return null;
-        if (removedSlots is not null && Array.IndexOf(removedSlots, true) >= 0 && faces.Count < order.Count * 0.55)
+        if (removedSlots is not null && Array.IndexOf(removedSlots, true) >= 0 && faces.Count < order.Count * 0.78)
             return null;
 
         RefineBoardAvailability(image, faces, theme);
@@ -478,7 +478,7 @@ internal sealed class BoardReader
                 if (!string.IsNullOrEmpty(f.Name) && f.NameScore >= 0.55f) namedReg++;
             }
         }
-        if (checkedReg >= 4 && namedReg * 2 < checkedReg)
+        if (checkedReg >= 4 && namedReg * 4 < checkedReg * 3)
             return null;
 
         Face[] ordered = faces.OrderBy(f => f.Bounds.Y).ThenBy(f => f.Bounds.X).ToArray();

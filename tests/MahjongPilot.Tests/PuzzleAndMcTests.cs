@@ -343,7 +343,71 @@ public sealed class PuzzleAndMcTests
             maxStates: 50_000, maxMs: 500,
             scoreAttackTargetScore: 1000);
         Assert.NotNull(plan);
-        Assert.True(plan!.StatesExplored < 500, $"Expected early exit <500 states, got {plan.StatesExplored}");
+        Assert.True(plan!.UnlockedAllDeadEnds);
+        Assert.True(plan.StatesExplored <= 3000, $"Expected bounded branch-and-bound <=3000 states, got {plan.StatesExplored}");
+    }
+
+    [Fact]
+    public void OfflineDealSolverScoreAttackFindsShorterHighStreakPlan()
+    {
+        // Build a board with 6 bamboo pairs and 2 wind pairs (all free on z=0).
+        // Starting with winds would break a streak; branch-and-bound must achieve target 1000 in 5 pairs.
+        var tiles = new DealTile[16];
+        string[] winds = ["東", "南"];
+        for (int p = 0; p < 2; p++)
+        {
+            tiles[p * 4] = new DealTile(p * 4, p * 4, 0, 0, 3, (byte)p, FaceKind.Regular, winds[p]);
+            tiles[p * 4 + 1] = new DealTile(p * 4 + 1, p * 4, 2, 0, 3, (byte)p, FaceKind.Regular, winds[p]);
+            tiles[p * 4 + 2] = new DealTile(p * 4 + 2, p * 4 + 2, 0, 0, 0, (byte)p, FaceKind.Regular, $"{(p == 0 ? "一" : "二")}条");
+            tiles[p * 4 + 3] = new DealTile(p * 4 + 3, p * 4 + 2, 2, 0, 0, (byte)p, FaceKind.Regular, $"{(p == 0 ? "一" : "二")}条");
+        }
+        for (int p = 0; p < 4; p++)
+        {
+            string name = $"{new[] { "三", "四", "五", "六" }[p]}条";
+            int id = 8 + p * 2;
+            tiles[id] = new DealTile(id, p * 2, 4, 0, 0, (byte)(p + 2), FaceKind.Regular, name);
+            tiles[id + 1] = new DealTile(id + 1, p * 2, 6, 0, 0, (byte)(p + 2), FaceKind.Regular, name);
+        }
+        var deal = new DailyChallengeDeal(
+            new DateOnly(2026, 6, 1), 0, "score_bnb", GameMode.ScoreAttack, "easy",
+            0, 180, 1000, 0, 10, 8, 1, tiles);
+        var model = new KnownBoardModel();
+        model.SeedFromDailyDeal(deal, projection: null, Rectangle.Empty);
+
+        OfflinePlan? plan = OfflineDealSolver.Solve(
+            model, Mask192.Empty, GameMode.ScoreAttack,
+            maxStates: 50_000, maxMs: 500,
+            scoreAttackTargetScore: 1000);
+        Assert.NotNull(plan);
+        Assert.True(plan!.UnlockedAllDeadEnds);
+        Assert.Equal(5, plan.Steps.Length);
+    }
+
+    [Fact]
+    public void OfflineDealSolverScoreAttackDoesNotExitPrematurelyOnHighTarget()
+    {
+        // 12 matching bamboo pairs (24 tiles): aggressive chainScore reaches 3400 in 6 pairs
+        // (100+250+400+550+700+850+1000 = 3850 in 7 pairs), while conservativeScore is only
+        // 100+150+200+250+300+300+300 = 1600 (< 3000), so early-exit must NOT fire at 7 pairs.
+        var tiles = new DealTile[24];
+        for (int p = 0; p < 12; p++)
+        {
+            string name = $"{new[] { "一", "二", "三", "四", "五", "六" }[p % 6]}条";
+            tiles[p * 2] = new DealTile(p * 2, (p % 6) * 2, (p / 6) * 2, 0, 0, (byte)(p % 6), FaceKind.Regular, name);
+            tiles[p * 2 + 1] = new DealTile(p * 2 + 1, (p % 6) * 2, (p / 6) * 2, 1, 0, (byte)(p % 6), FaceKind.Regular, name);
+        }
+        var deal = new DailyChallengeDeal(
+            new DateOnly(2026, 4, 1), 0, "score_high", GameMode.ScoreAttack, "easy",
+            0, 180, 3000, 0, 14, 6, 2, tiles);
+        var model = new KnownBoardModel();
+        model.SeedFromDailyDeal(deal, projection: null, Rectangle.Empty);
+
+        OfflinePlan? plan = OfflineDealSolver.Solve(
+            model, Mask192.Empty, GameMode.ScoreAttack,
+            maxStates: 50_000, maxMs: 500,
+            scoreAttackTargetScore: 3000);
+        Assert.NotNull(plan);
+        Assert.True(plan!.Steps.Length > 7, $"Expected solver to keep playing past 7 pairs for target 3000, got {plan.Steps.Length}");
     }
 
     [Fact]
@@ -371,14 +435,43 @@ public sealed class PuzzleAndMcTests
     public void CanUseMcFastLaneRequiresSeededWinningPlanAndRespectsGuards()
     {
         var winPlan = new OfflinePlan([(0, 1), (2, 3)], FullClear: true, UnlockedAllDeadEnds: false, 0, 0, 2, 1);
+        var scoreWinPlan = new OfflinePlan([(0, 1), (2, 3)], FullClear: false, UnlockedAllDeadEnds: true, 0, 0, 2, 1);
         var partialPlan = new OfflinePlan([(0, 1)], FullClear: false, UnlockedAllDeadEnds: false, 0, 0, 2, 1);
-        Assert.True(GamePlayer.CanUseMcFastLane(true, true, winPlan, 0, nearEnd: false, streak: 0));
+        Assert.True(GamePlayer.CanUseMcFastLane(true, true, winPlan, 0, nearEnd: false, streak: 0, GameMode.DailyClassic));
+        Assert.True(GamePlayer.CanUseMcFastLane(true, true, winPlan, 0, nearEnd: false, streak: 0, GameMode.GoldenTiles));
+        Assert.True(GamePlayer.CanUseMcFastLane(true, true, winPlan, 0, nearEnd: false, streak: 0, GameMode.MatchAttack));
+        Assert.True(GamePlayer.CanUseMcFastLane(true, true, scoreWinPlan, 0, nearEnd: false, streak: 0, GameMode.ScoreAttack));
+        Assert.False(GamePlayer.CanUseMcFastLane(true, true, scoreWinPlan, 0, nearEnd: true, streak: 0, GameMode.ScoreAttack));
+        Assert.False(GamePlayer.CanUseMcFastLane(true, true, winPlan, 0, nearEnd: false, streak: 0, GameMode.LightningTiles));
         Assert.False(GamePlayer.CanUseMcFastLane(false, true, winPlan, 0, nearEnd: false, streak: 0));
         Assert.False(GamePlayer.CanUseMcFastLane(true, false, winPlan, 0, nearEnd: false, streak: 0));
         Assert.False(GamePlayer.CanUseMcFastLane(true, true, partialPlan, 0, nearEnd: false, streak: 0));
         Assert.False(GamePlayer.CanUseMcFastLane(true, true, winPlan, 2, nearEnd: false, streak: 0));
         Assert.False(GamePlayer.CanUseMcFastLane(true, true, winPlan, 0, nearEnd: true, streak: 0));
         Assert.False(GamePlayer.CanUseMcFastLane(true, true, winPlan, 0, nearEnd: false, streak: 12));
+    }
+
+    [Fact]
+    public void GetActiveModelBoundsDetectsOuterShrinkOnly()
+    {
+        var model = new KnownBoardModel();
+        model.Tiles.Add(new KnownTile { Id = 0, GridX = 0, GridY = 2 });
+        model.Tiles.Add(new KnownTile { Id = 1, GridX = 4, GridY = 2 });
+        model.Tiles.Add(new KnownTile { Id = 2, GridX = 8, GridY = 2 });
+        model.Tiles.Add(new KnownTile { Id = 3, GridX = 4, GridY = 6 });
+        var tracker = model.StartRun();
+
+        var initial = GamePlayer.GetActiveModelBounds(tracker);
+        Assert.Equal((0, 8, 2, 6), initial);
+
+        tracker.RemovedIds.Add(1);
+        Assert.Equal(initial, GamePlayer.GetActiveModelBounds(tracker));
+
+        tracker.RemovedIds.Add(0);
+        Assert.Equal((4, 8, 2, 6), GamePlayer.GetActiveModelBounds(tracker));
+
+        tracker.RemovedIds.Add(3);
+        Assert.Equal((8, 8, 2, 2), GamePlayer.GetActiveModelBounds(tracker));
     }
 
     [Fact]

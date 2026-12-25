@@ -200,7 +200,12 @@ public sealed class GameTests
 
     [Fact]
     public void ReadsGroupedNumbersInScoreTargets()
-        => Assert.Equal(((int?)3730, (int?)10000), HudReader.ReadProgress("3，730 / 10,000"));
+    {
+        Assert.Equal(((int?)3730, (int?)10000), HudReader.ReadProgress("3，730 / 10,000"));
+        Assert.Equal(((int?)658, (int?)3100), HudReader.ReadProgress("658 / 3.100"));
+        Assert.Equal(((int?)658, (int?)3100), HudReader.ReadProgress("658 / 3, 100"));
+        Assert.Equal(((int?)514, (int?)4000), HudReader.ReadProgress("514 / 4 000"));
+    }
 
     [Fact]
     public void LightningRequiresMatchingCountersAndUsesTheMostUrgentPairFirst()
@@ -1276,6 +1281,29 @@ public sealed class GameTests
     }
 
     [Fact]
+    public void ActiveBlueBoardAndLeavePromptAreNotMisclassifiedAsNoMovesOrDeadEnd()
+    {
+        // Reproduces 2026-06-14-MatchAttack.png: white tile face above blue table cloth.
+        using var blueBoard = new Bitmap(200, 200);
+        using (var g = Graphics.FromImage(blueBoard)) g.Clear(Color.FromArgb(41, 60, 107));
+        blueBoard.SetPixel(100, 84, Color.FromArgb(223, 224, 223));
+        blueBoard.SetPixel(100, 104, Color.FromArgb(71, 116, 173));
+        var boardImg = new PixelImage(blueBoard);
+        Assert.False(HudReader.LooksLikeDeadEndCard(boardImg));
+        Assert.False(HudReader.LooksLikeNoMovesPanel(boardImg));
+        Assert.False(HudReader.IsDeadEndPopup(boardImg, new NoMovesDialog(false, null)));
+
+        // Reproduces 2026-06-14-GoldenTiles.png: leave prompt with orange 确定 (white text) and teal 取消.
+        using var leaveModal = new Bitmap(200, 200);
+        using (var g = Graphics.FromImage(leaveModal)) g.Clear(Color.FromArgb(20, 150, 144));
+        leaveModal.SetPixel(76, 124, Color.FromArgb(255, 255, 255));
+        leaveModal.SetPixel(124, 124, Color.FromArgb(0, 117, 107));
+        var leaveImg = new PixelImage(leaveModal);
+        Assert.False(HudReader.LooksLikeDeadEndCard(leaveImg));
+        Assert.False(HudReader.LooksLikeNoMovesPanel(leaveImg));
+    }
+
+    [Fact]
     public void DescribeFaceNamesTheSuitForTheMoveLog()
     {
         float[] dots = new float[22 * 28 * 3];
@@ -2277,6 +2305,23 @@ public sealed class GameTests
     }
 
     [Fact]
+    public void LeavePromptOnTealPanelNeverReturnsLeaveDeadEnd()
+    {
+        using var bitmap = new Bitmap(1482, 1151);
+        using (var g = Graphics.FromImage(bitmap)) g.Clear(Color.FromArgb(20, 150, 144));
+        bitmap.SetPixel(bitmap.Width / 2, bitmap.Height * 42 / 100, Color.White);
+        var screen = new GameScreen(new PixelImage(bitmap),
+        [
+            [new TextWord("每日挑战", new Rectangle(480, 410, 220, 52))],
+            [new TextWord("此操作将会放弃目前的游戏。确定要这样做吗？", new Rectangle(480, 500, 620, 42))],
+            [new TextWord("确定", new Rectangle(440, 690, 220, 60)), new TextWord("取消", new Rectangle(820, 690, 220, 60))]
+        ]);
+        Assert.True(screen.HasLeavePrompt());
+        Assert.NotNull(screen.ConfirmLeave());
+        Assert.Null(screen.LeaveDeadEnd());
+    }
+
+    [Fact]
     public void DeadEndMemoryRecordsPairedTilesAndUpDownLeftRightNeighborsAndReplansPath()
     {
         var boardArea = new Rectangle(0, 180, 1500, 820);
@@ -2610,6 +2655,49 @@ public sealed class GameTests
             Assert.Null(reader.Read(new PixelImage(winBmp), GameMode.GoldenTiles, default, prevGold));
             var prevMatch = new Hud(GameMode.MatchAttack, null, null, 1200, 30, 34, new Rectangle(0, 195, w, 808), themeY);
             Assert.Null(reader.Read(new PixelImage(winBmp), GameMode.MatchAttack, default, prevMatch));
+        }
+
+        // ScoreAttack WITH golden score panel and red progress bar (~20% filled) must fall back to ReadScoreFill
+        // even when digits are obscured, both with previous != null and with previous == null + above-ad goal text.
+        using (var saBmp = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format24bppRgb))
+        {
+            using (var g = Graphics.FromImage(saBmp))
+            {
+                g.Clear(Color.FromArgb(20, 40, 70));
+                int toolbarY = themeY - w * 29 / 1000;
+                using var toolbarBrush = new SolidBrush(Color.FromArgb(75, 115, 60));
+                g.FillRectangle(toolbarBrush, 0, 0, w, toolbarY);
+                using var goldBrush = new SolidBrush(Color.FromArgb(215, 165, 65));
+                using var darkBrush = new SolidBrush(Color.FromArgb(40, 28, 12));
+                using var redBrush = new SolidBrush(Color.FromArgb(220, 58, 32));
+                g.FillRectangle(goldBrush, w * 240 / 1000, stripY - 22, w * 520 / 1000, 44);
+                int barLeft = w * 365 / 1000, barRight = w * 489 / 1000;
+                g.FillRectangle(darkBrush, barLeft, stripY - 12, barRight - barLeft, 24);
+                g.FillRectangle(redBrush, barLeft, stripY - 10, (barRight - barLeft) * 20 / 100, 20);
+            }
+            var prevScore = new Hud(GameMode.ScoreAttack, null, null, 500, 500, 3000, new Rectangle(0, 195, w, 808), themeY);
+            Hud? liveRead = reader.Read(new PixelImage(saBmp), GameMode.ScoreAttack, default, prevScore);
+            Assert.NotNull(liveRead);
+            Assert.Equal(3000, liveRead!.Target);
+            Assert.NotNull(liveRead.Score);
+            Assert.InRange(liveRead.Score!.Value, 480, 720);
+
+            // Also confirm panel-only ScoreAttack frame without digits or previous still returns non-null (never crashes HUD verify).
+            using (var adBmp = (Bitmap)saBmp.Clone())
+            {
+                using (var g = Graphics.FromImage(adBmp))
+                {
+                    using var barBrush = new SolidBrush(Color.FromArgb(180, 70, 55));
+                    g.FillRectangle(barBrush, 0, h - 140, w, 46);
+                    using var font = new Font("Microsoft YaHei UI", 24, FontStyle.Bold, GraphicsUnit.Pixel);
+                    g.DrawString("目标 在 3:10 时间内得 3,100 点!", font, Brushes.White, 40, h - 134);
+                }
+                Hud? coldRead = reader.Read(new PixelImage(adBmp), GameMode.ScoreAttack, default);
+                Assert.NotNull(coldRead);
+                Assert.Equal(3100, coldRead!.Target);
+                Assert.NotNull(coldRead.Score);
+                Assert.InRange(coldRead.Score!.Value, 500, 750);
+            }
         }
     }
 

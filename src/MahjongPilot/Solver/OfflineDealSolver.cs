@@ -368,14 +368,21 @@ internal static class OfflineDealSolver
         int scoreExitThreshold = isScoreAttack && scoreAttackTargetScore is > 0
             ? scoreAttackTargetScore.Value + 400
             : int.MaxValue;
+        int bestWinDepth = int.MaxValue;
+        int winSearchStateCap = maxStates;
+        long winSearchMsCap = maxMs;
 
         ulong startHash = 0;
         ForEachBit(initialRemoved, i => startHash ^= zobrist[i]);
 
-        bool Dfs(Mask192 removed, ulong hash, int depth, MovePlanner.SuitGroup curSuit, int curStreak, int chainScore)
+        bool Dfs(Mask192 removed, ulong hash, int depth, MovePlanner.SuitGroup curSuit, int curStreak, int chainScore, int conservativeScore)
         {
-            if (stopSearch || statesExplored >= phaseLimit || statesExplored >= maxStates || sw.ElapsedMilliseconds >= maxMs)
+            if (stopSearch || statesExplored >= phaseLimit || statesExplored >= maxStates
+                || statesExplored >= winSearchStateCap || sw.ElapsedMilliseconds >= maxMs
+                || sw.ElapsedMilliseconds >= winSearchMsCap)
                 return false;
+            if (isScoreAttack && bestWinDepth < int.MaxValue && depth >= bestWinDepth)
+                return true;
             if ((statesExplored & 255) == 0 && token.IsCancellationRequested) { stopSearch = true; return false; }
             if (isScoreAttack)
             {
@@ -399,6 +406,9 @@ internal static class OfflineDealSolver
             };
             bool unlockedAll = mustClearTargetCount > 0 && clearedMustClear >= mustClearTargetCount;
 
+            bool reachedScoreTarget = isScoreAttack && chainScore >= scoreExitThreshold
+                && (!scoreAttackTargetScore.HasValue || conservativeScore >= scoreAttackTargetScore.Value);
+
             if (depth > 0)
             {
                 bool better;
@@ -406,9 +416,29 @@ internal static class OfflineDealSolver
                 if (isScoreAttack)
                 {
                     scoreEval = chainScore + clearedTotal * 40 + (unlockedAll ? 1200 : clearedMustClear * 120);
-                    better = scoreEval > bestScoreEval
+                    if (reachedScoreTarget)
+                    {
+                        bool betterWin = !bestUnlockedAll || depth < bestWinDepth
+                            || (depth == bestWinDepth && chainScore > bestChainScore);
+                        if (betterWin)
+                        {
+                            bestUnlockedAll = true;
+                            bestWinDepth = depth;
+                            bestClearedTotal = clearedTotal;
+                            bestScoreEval = scoreEval;
+                            bestChainScore = chainScore;
+                            bestSteps = currentPath.ToArray();
+                        }
+                        if (winSearchStateCap == maxStates)
+                        {
+                            winSearchStateCap = Math.Min(maxStates, statesExplored + 2_500);
+                            winSearchMsCap = Math.Min(maxMs, sw.ElapsedMilliseconds + 25);
+                        }
+                        return true;
+                    }
+                    better = !bestUnlockedAll && (scoreEval > bestScoreEval
                         || (scoreEval == bestScoreEval && chainScore > bestChainScore)
-                        || (scoreEval == bestScoreEval && chainScore == bestChainScore && clearedTotal > bestClearedTotal);
+                        || (scoreEval == bestScoreEval && chainScore == bestChainScore && clearedTotal > bestClearedTotal));
                 }
                 else
                 {
@@ -427,11 +457,6 @@ internal static class OfflineDealSolver
                 }
             }
 
-            if (isScoreAttack && chainScore >= scoreExitThreshold)
-            {
-                stopSearch = true;
-                return true;
-            }
             if (fullClear)
             {
                 if (!isScoreAttack)
@@ -481,16 +506,21 @@ internal static class OfflineDealSolver
                     int stepPts = moveSuit == MovePlanner.SuitGroup.Unknown
                         ? 80
                         : 100 + Math.Min(nextStreak - 1, 7) * 150;
+                    int conservativePts = moveSuit == MovePlanner.SuitGroup.Unknown
+                        ? 80
+                        : 100 + Math.Min(nextStreak - 1, 4) * 50;
                     MovePlanner.SuitGroup nextSuit = moveSuit != MovePlanner.SuitGroup.Unknown ? moveSuit : curSuit;
-                    childExhausted = Dfs(removed.With(a).With(b), hash ^ zobrist[a] ^ zobrist[b], depth + 1, nextSuit, nextStreak, chainScore + stepPts);
+                    childExhausted = Dfs(removed.With(a).With(b), hash ^ zobrist[a] ^ zobrist[b], depth + 1, nextSuit, nextStreak, chainScore + stepPts, conservativeScore + conservativePts);
                 }
                 else
                 {
-                    childExhausted = Dfs(removed.With(a).With(b), hash ^ zobrist[a] ^ zobrist[b], depth + 1, curSuit, curStreak, chainScore);
+                    childExhausted = Dfs(removed.With(a).With(b), hash ^ zobrist[a] ^ zobrist[b], depth + 1, curSuit, curStreak, chainScore, conservativeScore);
                 }
                 currentPath.RemoveAt(currentPath.Count - 1);
                 if (!childExhausted) allSubtreesExhausted = false;
-                if (stopSearch || statesExplored >= phaseLimit || statesExplored >= maxStates || sw.ElapsedMilliseconds >= maxMs)
+                if (stopSearch || statesExplored >= phaseLimit || statesExplored >= maxStates
+                    || statesExplored >= winSearchStateCap || sw.ElapsedMilliseconds >= maxMs
+                    || sw.ElapsedMilliseconds >= winSearchMsCap)
                     return false;
             }
 
@@ -501,13 +531,13 @@ internal static class OfflineDealSolver
 
         if (isScoreAttack)
         {
-            Dfs(initialRemoved, startHash, 0, initialScoreSuit, initialScoreStreak, 0);
+            Dfs(initialRemoved, startHash, 0, initialScoreSuit, initialScoreStreak, 0, 0);
         }
         else
         {
             // Phase 1: fast deterministic DFS with a small budget so easy boards solve in <1ms.
             phaseLimit = Math.Min(maxStates, 4_000);
-            bool phase1Done = Dfs(initialRemoved, startHash, 0, initialScoreSuit, initialScoreStreak, 0);
+            bool phase1Done = Dfs(initialRemoved, startHash, 0, initialScoreSuit, initialScoreStreak, 0, 0);
 
             // Phase 2: restarted randomized DFS to escape early bad subtrees.
             if (!stopSearch && !phase1Done && !deadStates!.Contains(startHash))
@@ -523,7 +553,7 @@ internal static class OfflineDealSolver
                     restartRng = new Random(unchecked(0x5A17 + restartIndex * 7919));
                     focusRelevant = mode is GameMode.GoldenTiles or GameMode.LightningTiles && (restartIndex & 1) == 0;
                     jitterSpan = restartIndex < 4 ? 350 : 900 + (restartIndex % 4) * 400;
-                    Dfs(initialRemoved, startHash, 0, initialScoreSuit, initialScoreStreak, 0);
+                    Dfs(initialRemoved, startHash, 0, initialScoreSuit, initialScoreStreak, 0, 0);
                     budget = Math.Min(20_000, budget * 1.35);
                     restartIndex++;
                 }

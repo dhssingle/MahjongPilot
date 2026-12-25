@@ -31,6 +31,7 @@ internal sealed class GameNavigator(
         WaitForDealtTiles(mode, settings);
         WaitForBoardSettled(mode, settings);
         int moves = 0;
+        int passMoves = 0;
         int restarts = 0;
         int focusRecoveries = 0;
         int introRetries = 0;
@@ -102,9 +103,11 @@ internal sealed class GameNavigator(
                         Mode = mode,
                         DryRun = false,
                         MaxMoves = settings.MaxMoves
-                    }, budget.Token, control, recorded, unresolvedDirectory: unresolvedDirectory, mcDeal: mcDeal);
+                    }, budget.Token, control, recorded, unresolvedDirectory: unresolvedDirectory,
+                        mcDeal: passMoves == 0 ? mcDeal : null);
                     exitCode = activePlayer.Run();
                     moves += activePlayer.AppliedMoves;
+                    passMoves += activePlayer.AppliedMoves;
                     if (activePlayer.NeedsRetry)
                     {
                         unverifiedRetryPending = true;
@@ -154,6 +157,7 @@ internal sealed class GameNavigator(
                                 return (0, moves, null);
                             }
                             activePlayer = null;
+                            passMoves = 0;
                             continue;
                         }
                     }
@@ -205,6 +209,7 @@ internal sealed class GameNavigator(
                     {
                         return (exitCode, moves, DescribeRestartFailure(activePlayer.StopReason, ex.Message));
                     }
+                    passMoves = 0;
                     continue;
                 }
                 if (stoppedScreen is not null && !failed)
@@ -254,6 +259,7 @@ internal sealed class GameNavigator(
                     {
                         return (exitCode, moves, DescribeRestartFailure(activePlayer.StopReason, ex.Message));
                     }
+                    passMoves = 0;
                     continue;
                 }
                 return (exitCode, moves, activePlayer.StopReason);
@@ -335,7 +341,6 @@ internal sealed class GameNavigator(
         int backs = 0;
         for (int attempt = 0; attempt < 12; attempt++)
         {
-            DismissNoMovesDialog(mode);
             var (position, screen) = Observe();
             if (hud.IsWin(screen.Image, mode, token) || screen.IsWinResult())
                 return ReopenOutcome.AlreadyCompleted;
@@ -363,6 +368,8 @@ internal sealed class GameNavigator(
                 WaitMs(900);
                 continue;
             }
+            if (TryDismissNoMovesDialog(position, screen, mode))
+                continue;
             if (screen.StartChallenge() is { } start)
             {
                 GameMode modalMode = screen.StartChallengeMode();
@@ -413,11 +420,20 @@ internal sealed class GameNavigator(
     private void DismissNoMovesDialog(GameMode mode)
     {
         var (position, screen) = Observe();
+        TryDismissNoMovesDialog(position, screen, mode);
+    }
+
+    private bool TryDismissNoMovesDialog(WindowPosition position, GameScreen screen, GameMode mode)
+    {
+        if (screen.HasLeavePrompt() || screen.StartChallenge() is not null
+            || screen.RetryChallenge() is not null || screen.IsWinResult()
+            || screen.HasEarnedChallengeReward())
+            return false;
         if (screen.LeaveDeadEnd() is { } end)
         {
             desktop.Click(position, GameScreen.Center(end));
             WaitMs(550);
-            return;
+            return true;
         }
         if (mode != GameMode.LightningTiles)
         {
@@ -425,22 +441,23 @@ internal sealed class GameNavigator(
             {
                 desktop.Click(position, GameScreen.Center(endButton));
                 WaitMs(550);
-                return;
+                return true;
             }
             if (HudReader.LooksLikeNoMovesPanel(screen.Image))
             {
                 desktop.Click(position, GameScreen.Center(screen.Area(0.52, 0.58, 0.74, 0.68)));
                 WaitMs(550);
-                return;
+                return true;
             }
-            return;
+            return false;
         }
-        if (!HudReader.LooksLikeNoMovesPanel(screen.Image)) return;
+        if (!HudReader.LooksLikeNoMovesPanel(screen.Image)) return false;
         Point resume = screen.ContinueGame() is { } button
             ? GameScreen.Center(button)
             : new Point(screen.Image.Width * 38 / 100, screen.Image.Height * 62 / 100);
         desktop.Click(position, resume);
         WaitMs(550);
+        return true;
     }
 
     private bool WaitForDealtTiles(GameMode mode, Settings settings, bool checkAlreadyEarned = false)
@@ -636,10 +653,10 @@ internal sealed class GameNavigator(
             Rectangle? backButton = allowLeave ? screen.Back() : null;
             Rectangle? cancelIntro = (screen.StartChallenge() is not null || screen.HasEarnedChallengeReward())
                 ? screen.CancelStartChallenge() : null;
-            Rectangle? button = screen.LeaveDeadEnd() ?? (!allowLeave
-                ? screen.ResultDismiss() ?? screen.ContinueGame() ?? cancelIntro
+            Rectangle? button = !allowLeave
+                ? screen.LeaveDeadEnd() ?? screen.ResultDismiss() ?? screen.ContinueGame() ?? cancelIntro
                 : screen.HasLeavePrompt() ? screen.ConfirmLeave()
-                : screen.ResultDismiss() ?? screen.ContinueGame() ?? screen.ConfirmLeave() ?? cancelIntro ?? backButton);
+                : screen.LeaveDeadEnd() ?? screen.ResultDismiss() ?? screen.ContinueGame() ?? screen.ConfirmLeave() ?? cancelIntro ?? backButton;
             bool clickedBack = backButton.HasValue && button == backButton;
             if (button is null)
             {

@@ -436,6 +436,33 @@ public sealed class ChallengeCalendarTests
         Assert.Equal(ChallengeAvailability.Completed, completed!.Value.Availability);
     }
 
+    [Fact]
+    public void DailyCommandDefaultsOutputOutsideTempDirectory()
+    {
+        MahjongPilot.Solver.DailyCommand.Options parsed = MahjongPilot.Solver.DailyCommand.Parse(["--all-unfinished"], new DateOnly(2026, 12, 25));
+        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (!string.IsNullOrWhiteSpace(localAppData))
+        {
+            Assert.Contains("MahjongPilot", parsed.OutputDirectory, StringComparison.OrdinalIgnoreCase);
+            Assert.StartsWith(localAppData, parsed.OutputDirectory, StringComparison.OrdinalIgnoreCase);
+            Assert.False(parsed.OutputDirectory.StartsWith(Path.GetTempPath(), StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    [Fact]
+    public void HasLeavePromptDetectsLeaveChallengeHeadingWithoutAbandonText()
+    {
+        using var bitmap = new Bitmap(1500, 1165);
+        var px = new PixelImage(bitmap);
+        var screen = new GameScreen(px,
+        [
+            [new("离开挑战", new(520, 420, 200, 44))],
+            [new("确定", new(460, 640, 90, 40)), new("取消", new(820, 640, 90, 40))]
+        ]);
+        Assert.True(screen.HasLeavePrompt());
+        Assert.Equal(new Rectangle(460, 640, 90, 40), screen.ConfirmLeave());
+    }
+
     private static GameScreen DrawCards(DateOnly selected, DateOnly today)
     {
         using var bitmap = new Bitmap(1400, 1000);
