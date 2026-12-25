@@ -132,7 +132,9 @@ internal sealed class GameNavigator(
                 }
                 catch (GameWindowFocusException) when (activate)
                 {
-                    moves += activePlayer?.AppliedMoves ?? 0;
+                    int appliedBeforeFocusLoss = activePlayer?.AppliedMoves ?? 0;
+                    moves += appliedBeforeFocusLoss;
+                    passMoves += appliedBeforeFocusLoss;
                     activePlayer = null;
                     if (++focusRecoveries >= 8)
                         return (2, moves, "The game window could not keep focus.");
@@ -281,7 +283,7 @@ internal sealed class GameNavigator(
         if (screen.StartChallenge() is not null || screen.HasLeavePrompt()
             || hud.Read(screen.Image, mode, token) is not { } state) return false;
         BoardView visible = board.Read(screen.Image, state.Board, settings.Theme, settings.Style, token,
-            state.ThemeSampleY, state.Counters, recovery: true, allowGold: mode == GameMode.GoldenTiles);
+            state.ThemeSampleY, state.Counters, recovery: true, allowGold: ChallengeModePolicy.For(mode).AllowGoldFaces);
         return MovePlanner.Find(visible, mode, token, state.Counters, recovery: true).Length > 0;
     }
 
@@ -342,50 +344,53 @@ internal sealed class GameNavigator(
         for (int attempt = 0; attempt < 12; attempt++)
         {
             var (position, screen) = Observe();
-            if (hud.IsWin(screen.Image, mode, token) || screen.IsWinResult())
-                return ReopenOutcome.AlreadyCompleted;
-            if (screen.HasEarnedChallengeReward())
+            ScreenModal modal = ScreenModalClassifier.Classify(screen, hud, mode, token);
+            switch (modal.Kind)
             {
-                if (screen.CancelStartChallenge() is { } cancelEarned)
-                {
-                    desktop.Click(position, GameScreen.Center(cancelEarned));
-                    WaitMs(400);
-                }
-                return ReopenOutcome.AlreadyCompleted;
-            }
-            if (screen.RetryChallenge() is { } retry)
-            {
-                Console.Error.WriteLine("Retrying the same challenge from its result screen.");
-                desktop.Click(position, GameScreen.Center(retry));
-                reopened = true;
-                WaitMs(700);
-                break;
-            }
-            if (screen.HasLeavePrompt() && screen.ConfirmLeave() is { } confirm)
-            {
-                Console.Error.WriteLine("Confirming the leave, then opening the same challenge again.");
-                desktop.Click(position, GameScreen.Center(confirm));
-                WaitMs(900);
-                continue;
-            }
-            if (TryDismissNoMovesDialog(position, screen, mode))
-                continue;
-            if (screen.StartChallenge() is { } start)
-            {
-                GameMode modalMode = screen.StartChallengeMode();
-                if (modalMode != GameMode.Auto && modalMode != mode)
-                {
-                    Console.Error.WriteLine($"Canceling unexpected {modalMode} dialog while reopening {mode}.");
-                    Rectangle cancelBtn = screen.CancelStartChallenge() ?? screen.Area(0.52, 0.56, 0.74, 0.70);
-                    desktop.Click(position, GameScreen.Center(cancelBtn));
+                case ScreenModalKind.WinResult:
+                    return ReopenOutcome.AlreadyCompleted;
+                case ScreenModalKind.EarnedReward:
+                    if (modal.SecondaryAction is { } cancelEarned)
+                    {
+                        desktop.Click(position, GameScreen.Center(cancelEarned));
+                        WaitMs(400);
+                    }
+                    return ReopenOutcome.AlreadyCompleted;
+                case ScreenModalKind.FailRetry when modal.PrimaryAction is { } retry:
+                    Console.Error.WriteLine("Retrying the same challenge from its result screen.");
+                    desktop.Click(position, GameScreen.Center(retry));
+                    reopened = true;
                     WaitMs(700);
+                    break;
+                case ScreenModalKind.LeavePrompt when modal.PrimaryAction is { } confirm:
+                    Console.Error.WriteLine("Confirming the leave, then opening the same challenge again.");
+                    desktop.Click(position, GameScreen.Center(confirm));
+                    WaitMs(900);
                     continue;
-                }
-                desktop.Click(position, GameScreen.Center(start));
-                reopened = true;
-                WaitMs(700);
-                break;
+                case ScreenModalKind.DeadEnd when modal.SecondaryAction is { } end:
+                    desktop.Click(position, GameScreen.Center(end));
+                    WaitMs(550);
+                    continue;
+                case ScreenModalKind.LightningWarning when modal.PrimaryAction is { } resume:
+                    desktop.Click(position, GameScreen.Center(resume));
+                    WaitMs(550);
+                    continue;
+                case ScreenModalKind.StartChallenge when modal.PrimaryAction is { } start:
+                    if (modal.StartMode != GameMode.Auto && modal.StartMode != mode)
+                    {
+                        Console.Error.WriteLine($"Canceling unexpected {modal.StartMode} dialog while reopening {mode}.");
+                        Rectangle cancelBtn = modal.SecondaryAction ?? screen.Area(0.52, 0.56, 0.74, 0.70);
+                        desktop.Click(position, GameScreen.Center(cancelBtn));
+                        WaitMs(700);
+                        continue;
+                    }
+                    desktop.Click(position, GameScreen.Center(start));
+                    reopened = true;
+                    WaitMs(700);
+                    break;
             }
+            if (reopened && modal.Kind is ScreenModalKind.FailRetry or ScreenModalKind.StartChallenge)
+                break;
             if (ChallengeCalendar.FindModeCardStatus(screen, mode) is { } cardStatus)
             {
                 if (cardStatus.Availability == ChallengeAvailability.Completed)
@@ -425,37 +430,15 @@ internal sealed class GameNavigator(
 
     private bool TryDismissNoMovesDialog(WindowPosition position, GameScreen screen, GameMode mode)
     {
-        if (screen.HasLeavePrompt() || screen.StartChallenge() is not null
-            || screen.RetryChallenge() is not null || screen.IsWinResult()
-            || screen.HasEarnedChallengeReward())
-            return false;
-        if (screen.LeaveDeadEnd() is { } end)
+        ScreenModal modal = ScreenModalClassifier.Classify(screen, hud, mode, token);
+        Rectangle? action = modal.Kind switch
         {
-            desktop.Click(position, GameScreen.Center(end));
-            WaitMs(550);
-            return true;
-        }
-        if (mode != GameMode.LightningTiles)
-        {
-            if (screen.EndGame() is { } endButton)
-            {
-                desktop.Click(position, GameScreen.Center(endButton));
-                WaitMs(550);
-                return true;
-            }
-            if (HudReader.LooksLikeNoMovesPanel(screen.Image))
-            {
-                desktop.Click(position, GameScreen.Center(screen.Area(0.52, 0.58, 0.74, 0.68)));
-                WaitMs(550);
-                return true;
-            }
-            return false;
-        }
-        if (!HudReader.LooksLikeNoMovesPanel(screen.Image)) return false;
-        Point resume = screen.ContinueGame() is { } button
-            ? GameScreen.Center(button)
-            : new Point(screen.Image.Width * 38 / 100, screen.Image.Height * 62 / 100);
-        desktop.Click(position, resume);
+            ScreenModalKind.DeadEnd => modal.SecondaryAction,
+            ScreenModalKind.LightningWarning => modal.PrimaryAction,
+            _ => null
+        };
+        if (action is not { } target) return false;
+        desktop.Click(position, GameScreen.Center(target));
         WaitMs(550);
         return true;
     }
@@ -512,7 +495,7 @@ internal sealed class GameNavigator(
         if (screen.StartChallenge() is not null || screen.HasLeavePrompt()
             || hud.Read(screen.Image, mode, token) is not { } state) return false;
         if (HasWhiteBanner(screen.Image, state.Board)) return false;
-        bool allowGold = mode is GameMode.GoldenTiles or GameMode.Auto;
+        bool allowGold = ChallengeModePolicy.For(mode).AllowGoldFaces;
         BoardView visible = board.Read(screen.Image, state.Board, settings.Theme, settings.Style, token,
             state.ThemeSampleY, state.Counters, allowGold: allowGold);
         if (mode == GameMode.LightningTiles && visible.Faces.Count(face => face.Lightning is not null) >= 2)
@@ -642,6 +625,25 @@ internal sealed class GameNavigator(
         throw new InvalidOperationException($"Could not confirm the game screen within {navigation.TotalSeconds:0}s after {description}.");
     }
 
+    internal static Rectangle? SelectDismissButton(GameScreen screen, bool allowLeave, CancellationToken token)
+    {
+        Rectangle? backButton = allowLeave ? screen.Back() : null;
+        Rectangle? fallback = screen.ResultDismiss() ?? screen.ContinueGame()
+            ?? (allowLeave ? screen.ConfirmLeave() ?? backButton : null);
+        ScreenModal modal = ScreenModalClassifier.Classify(screen, hud: null, GameMode.Auto, token);
+        return modal.Kind switch
+        {
+            ScreenModalKind.LeavePrompt => allowLeave ? modal.PrimaryAction : null,
+            ScreenModalKind.DeadEnd => modal.SecondaryAction ?? fallback,
+            ScreenModalKind.WinResult => modal.PrimaryAction ?? fallback,
+            ScreenModalKind.EarnedReward or ScreenModalKind.StartChallenge =>
+                screen.ResultDismiss() ?? screen.ContinueGame() ?? modal.SecondaryAction
+                    ?? (allowLeave ? screen.ConfirmLeave() ?? backButton : null),
+            ScreenModalKind.FailRetry => modal.SecondaryAction ?? (allowLeave ? backButton : null),
+            _ => fallback
+        };
+    }
+
     public GameScreen DismissUntil(Func<GameScreen, bool> expected, string description, bool allowLeave = true)
     {
         var waiting = Stopwatch.StartNew();
@@ -651,12 +653,7 @@ internal sealed class GameNavigator(
             var (position, screen) = Observe();
             if (expected(screen)) return screen;
             Rectangle? backButton = allowLeave ? screen.Back() : null;
-            Rectangle? cancelIntro = (screen.StartChallenge() is not null || screen.HasEarnedChallengeReward())
-                ? screen.CancelStartChallenge() : null;
-            Rectangle? button = !allowLeave
-                ? screen.LeaveDeadEnd() ?? screen.ResultDismiss() ?? screen.ContinueGame() ?? cancelIntro
-                : screen.HasLeavePrompt() ? screen.ConfirmLeave()
-                : screen.LeaveDeadEnd() ?? screen.ResultDismiss() ?? screen.ContinueGame() ?? screen.ConfirmLeave() ?? cancelIntro ?? backButton;
+            Rectangle? button = SelectDismissButton(screen, allowLeave, token);
             bool clickedBack = backButton.HasValue && button == backButton;
             if (button is null)
             {

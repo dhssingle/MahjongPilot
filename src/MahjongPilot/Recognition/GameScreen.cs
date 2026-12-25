@@ -140,7 +140,7 @@ internal sealed class GameScreen(PixelImage image, TextWord[][] lines, GameTextR
 
     public Rectangle? StartChallenge()
     {
-        if (HasLeavePrompt()) return null;
+        if (HasLeavePrompt() || BlockingPrompt == "没有更多的匹配") return null;
         Rectangle area = Area(0.12, 0.25, 0.88, 0.80);
         if (Locate("开始游戏", area) is { } exact) return exact;
         Rectangle leftButton = Area(0.18, 0.45, 0.56, 0.72);
