@@ -12,7 +12,7 @@ internal sealed record Hud(GameMode Mode, int? Remaining, int? Matches, int? Sco
 {
     public LightningCounter[] Counters { get; init; } = [];
 
-    public bool ReachedGoal => Remaining == 0 || (Mode is GameMode.MatchAttack or GameMode.GoldenTiles && Progress is { } value && Target is { } target && target > 0 && value >= target);
+    public bool ReachedGoal => ChallengeModePolicy.For(Mode).HasReachedGoal(this);
 }
 
 internal sealed partial class HudReader
@@ -73,9 +73,10 @@ internal sealed partial class HudReader
         GameMode mode = requested == GameMode.Auto ? inferred : requested;
         if (mode is GameMode.Auto or GameMode.Classic || (inferred != GameMode.Auto && inferred != mode)) return null;
 
+        ChallengeModePolicy policy = ChallengeModePolicy.For(mode);
         int themeY = previous?.ThemeSampleY ?? (ToolbarTop(image) + w * 29 / 1000);
         int stripY = themeY + w * 46 / 1000;
-        bool dailyScorePanel = mode is GameMode.DailyClassic or GameMode.ScoreAttack && HasDailyScorePanel(image, stripY);
+        bool dailyScorePanel = policy.HasDailyScorePanel && HasDailyScorePanel(image, stripY);
         if (mode == GameMode.ScoreAttack && !dailyScorePanel) return null;
 
         LightningCounter[] counters = mode == GameMode.LightningTiles
@@ -86,31 +87,8 @@ internal sealed partial class HudReader
         string progressText = "";
         if (mode is GameMode.MatchAttack or GameMode.GoldenTiles)
         {
-            int progressY = stripY + w / 100;
-            string fastRatio = CounterDigits.ReadRatio(image, FieldBounds(image, .463, .537, progressY));
-            var (fastVal, fastTarget) = ReadProgress(fastRatio);
-            if (fastVal is >= 0 && fastTarget is > 0 and <= 200 && fastVal <= fastTarget
-                && (previous?.Target is null || fastTarget == previous.Target)
-                && (previous?.Progress is null || (fastVal >= previous.Progress && fastVal <= previous.Progress + 1)))
-            {
-                (value, target) = (fastVal, fastTarget);
-                progressText = fastRatio;
-                counterRatioOk = true;
-            }
-            else
-            {
-                progressText = ReadField(image, .463, .537, progressY, token);
-                if (!Ratio().IsMatch(progressText))
-                    progressText = ReadField(image, .427, .573, progressY, token);
-                (value, target) = ReadProgress(progressText);
-                int? leftCount = CounterDigits.Read(image, FieldBounds(image, .451, .499, progressY));
-                int? rightCount = CounterDigits.Read(image, FieldBounds(image, .503, .55, progressY));
-                if (leftCount is >= 0 && rightCount is > 0 and <= 200 && leftCount <= rightCount
-                    && (previous?.Target is null || rightCount == previous.Target)
-                    && (target is null || rightCount == target)
-                    && (previous?.Progress is null || (leftCount >= previous.Progress && leftCount <= previous.Progress + 1)))
-                    (value, target) = (leftCount, rightCount);
-            }
+            progressText = ReadMatchOrGoldProgress(image, stripY, previous, token,
+                out value, out target, out counterRatioOk);
         }
         else if (mode == GameMode.ScoreAttack)
         {
@@ -120,38 +98,8 @@ internal sealed partial class HudReader
             if (target is < 100) { target = null; value = null; }
         }
 
-        int? score = null;
-        if (mode != GameMode.ScoreAttack)
-        {
-            double scoreLeft = mode switch
-            {
-                GameMode.LightningTiles => .257,
-                GameMode.DailyClassic => .387,
-                _ => .308
-            };
-            double scoreRight = mode switch
-            {
-                GameMode.LightningTiles => .337,
-                GameMode.DailyClassic => .469,
-                _ => .385
-            };
-            int scoreY = mode == GameMode.DailyClassic ? stripY + w / 290 : stripY;
-            bool allowFastScore = mode switch
-            {
-                GameMode.DailyClassic => dailyScorePanel,
-                GameMode.LightningTiles => counters.Length > 0,
-                _ => true
-            };
-            if (allowFastScore)
-            {
-                int? fastScore = CounterDigits.Read(image, FieldBounds(image, scoreLeft, scoreRight, scoreY));
-                if (fastScore is >= 0 && (previous?.Score is null || fastScore >= previous.Score))
-                    score = fastScore;
-            }
-            bool skipSlowScoreOcr = mode == GameMode.MatchAttack && previous is not null && counterRatioOk;
-            if (score is null && !skipSlowScoreOcr)
-                score = ParseNumber(ReadField(image, scoreLeft, scoreRight, scoreY, token, digitsOnly: true));
-        }
+        int? score = ReadStandardScore(image, policy, stripY, dailyScorePanel, counters.Length,
+            counterRatioOk, previous, token);
 
         if (mode == GameMode.MatchAttack && previous?.Target is null)
             (value, target) = ApplyMatchGoal(objective, value, target);
@@ -189,22 +137,75 @@ internal sealed partial class HudReader
         if (value is null && target is > 1 and <= 180 && mode is GameMode.MatchAttack or GameMode.GoldenTiles)
             value = ReadProgressFill(image, stripY + w / 100, target.Value);
         if (mode == GameMode.ScoreAttack)
-        {
-            if (value is { } points && target is > 0 && !ScoreMatchesFill(image, stripY, points, target.Value))
-                value = null;
-            if (value is null && target is >= 100 && ReadScoreFill(image, stripY, target.Value) is { } filled)
-            {
-                value = previous?.Score is { } prevScore && filled < prevScore
-                    && prevScore - filled <= Math.Max(120, target.Value / 18)
-                    ? prevScore
-                    : filled;
-            }
-            score = value;
-        }
+            ApplyScoreAttackPostProcess(image, stripY, previous, target, ref value, out score);
         if (score is null && value is null && !observedTarget && counters.Length == 0 && !dailyScorePanel) return null;
 
         return new Hud(mode, null, null, score, value, target ?? previous?.Target,
             Rectangle.FromLTRB(0, stripY + w * 29 / 1000, w, bottom - w / 30), themeY) { Counters = counters };
+    }
+
+    private string ReadMatchOrGoldProgress(PixelImage image, int stripY, Hud? previous,
+        CancellationToken token, out int? value, out int? target, out bool counterRatioOk)
+    {
+        int w = image.Width;
+        int progressY = stripY + w / 100;
+        string fastRatio = CounterDigits.ReadRatio(image, FieldBounds(image, .463, .537, progressY));
+        var (fastVal, fastTarget) = ReadProgress(fastRatio);
+        if (fastVal is >= 0 && fastTarget is > 0 and <= 200 && fastVal <= fastTarget
+            && (previous?.Target is null || fastTarget == previous.Target)
+            && (previous?.Progress is null || (fastVal >= previous.Progress && fastVal <= previous.Progress + 1)))
+        {
+            (value, target) = (fastVal, fastTarget);
+            counterRatioOk = true;
+            return fastRatio;
+        }
+
+        counterRatioOk = false;
+        string progressText = ReadField(image, .463, .537, progressY, token);
+        if (!Ratio().IsMatch(progressText))
+            progressText = ReadField(image, .427, .573, progressY, token);
+        (value, target) = ReadProgress(progressText);
+        int? leftCount = CounterDigits.Read(image, FieldBounds(image, .451, .499, progressY));
+        int? rightCount = CounterDigits.Read(image, FieldBounds(image, .503, .55, progressY));
+        if (leftCount is >= 0 && rightCount is > 0 and <= 200 && leftCount <= rightCount
+            && (previous?.Target is null || rightCount == previous.Target)
+            && (target is null || rightCount == target)
+            && (previous?.Progress is null || (leftCount >= previous.Progress && leftCount <= previous.Progress + 1)))
+            (value, target) = (leftCount, rightCount);
+        return progressText;
+    }
+
+    private int? ReadStandardScore(PixelImage image, ChallengeModePolicy policy, int stripY,
+        bool dailyScorePanel, int counterCount, bool counterRatioOk, Hud? previous, CancellationToken token)
+    {
+        if (policy.ScoreField is not { } layout) return null;
+        int scoreY = layout.YOffsetDivisor > 0 ? stripY + image.Width / layout.YOffsetDivisor : stripY;
+        int? score = null;
+        if (policy.AllowFastScore(dailyScorePanel, counterCount))
+        {
+            int? fastScore = CounterDigits.Read(image, FieldBounds(image, layout.Left, layout.Right, scoreY));
+            if (fastScore is >= 0 && (previous?.Score is null || fastScore >= previous.Score))
+                score = fastScore;
+        }
+        bool skipSlowScoreOcr = policy.Mode == GameMode.MatchAttack && previous is not null && counterRatioOk;
+        if (score is null && !skipSlowScoreOcr)
+            score = ParseNumber(ReadField(image, layout.Left, layout.Right, scoreY, token, digitsOnly: true));
+        return score;
+    }
+
+    private static void ApplyScoreAttackPostProcess(PixelImage image, int stripY,
+        Hud? previous, int? target, ref int? value, out int? score)
+    {
+        if (value is { } points && target is > 0 && !ScoreMatchesFill(image, stripY, points, target.Value))
+            value = null;
+        if (value is null && target is >= 100 && ReadScoreFill(image, stripY, target.Value) is { } filled)
+        {
+            value = previous?.Score is { } prevScore && filled < prevScore
+                && prevScore - filled <= Math.Max(120, target.Value / 18)
+                ? prevScore
+                : filled;
+        }
+        score = value;
     }
 
     // A dead end is only the game card 「没有更多的匹配」. A missing pair on the board is not enough.
@@ -234,8 +235,9 @@ internal sealed partial class HudReader
         if ((uint)buttonY >= (uint)image.Height) return false;
         Rgb resume = image[image.Width * 38 / 100, buttonY];
         Rgb end = image[image.Width * 62 / 100, buttonY];
-        bool warmButton = resume.Red > 160 && resume.Green > 140 && resume.Blue > 90
-            && resume.Red < 245 && resume.Red >= resume.Blue + 12;
+        bool warmButton = resume.Red > 160 && resume.Green > 140 && resume.Blue > 120
+            && resume.Red < 245 && resume.Red >= resume.Blue + 12
+            && resume.Red - resume.Blue <= 65 && resume.Red - resume.Green <= 30;
         bool endButton = end.Green > 90 && end.Blue > 80 && end.Red < 80
             && end.Green > end.Red + 30 && end.Blue - end.Green <= 20;
         return warmButton && endButton;
@@ -319,7 +321,7 @@ internal sealed partial class HudReader
 
     public bool IsAutoCompleting(PixelImage image, GameMode mode, CancellationToken token)
     {
-        if (mode is not (GameMode.DailyClassic or GameMode.Classic)) return false;
+        if (!ChallengeModePolicy.For(mode).SupportsAutoCompleteCascade) return false;
         int w = image.Width, h = image.Height;
         var banner = new Rectangle(w * 28 / 100, h * 30 / 100, w * 44 / 100, h * 30 / 100);
         string raw = Normalize(text.Read(image, banner, token));

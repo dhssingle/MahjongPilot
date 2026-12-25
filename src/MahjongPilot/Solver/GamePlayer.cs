@@ -48,7 +48,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
     internal static bool CanUseMcFastLane(bool isFullDealSeeded, bool hasProjection,
         OfflinePlan? plan, int planStep, bool nearEnd, int streak,
         GameMode mode = GameMode.DailyClassic)
-        => mode != GameMode.LightningTiles
+        => ChallengeModePolicy.For(mode).UsesFastLane
             && isFullDealSeeded && hasProjection && plan is not null
             && (plan.FullClear || plan.UnlockedAllDeadEnds)
             && planStep < plan.Steps.Length
@@ -106,11 +106,8 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
         }
         if (hud is null)
             throw new HudNotFoundException();
-        if (hud.Mode == GameMode.ScoreAttack && mcDeal is { TargetScore: >= 500 } && hud.Target != mcDeal.TargetScore)
-        {
-            hud = hud with { Target = mcDeal.TargetScore };
-            hud = hudReader.Read(image, settings.Mode, token, hud) ?? hud;
-        }
+        hud = ChallengeModePolicy.For(hud.Mode).ApplyMcStartupOverrides(hud, mcDeal,
+            updated => hudReader.Read(image, settings.Mode, token, updated));
         var state = ReadBoard(image, hud);
         if (settings.DryRun)
         {
@@ -161,15 +158,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
             Move? move = branch.Next(allowUncertain: false);
             if (move is not null && branch.HasCanonicalHash)
             {
-                int? expectedScore = state.Hud.Mode switch
-                {
-                    GameMode.DailyClassic or GameMode.Classic => 0,
-                    GameMode.LightningTiles when !move.Special && state.Hud.Counters.Length > 0 =>
-                        state.Hud.Counters.Sum(c => Math.Max(0, c.MovesLeft - 1)),
-                    GameMode.GoldenTiles => state.Hud.Progress.GetValueOrDefault() + (move.Special ? 1 : 0),
-                    GameMode.MatchAttack => state.Hud.Progress.GetValueOrDefault() + 1,
-                    _ => null
-                };
+                int? expectedScore = ChallengeModePolicy.For(state.Hud.Mode).ExhaustedStateScoreLimit(state.Hud, move.Special);
                 if (expectedScore is { } scoreLimit)
                 {
                     ulong nextHash = NextStateHash(branch, move, out bool hasCanonical);
@@ -839,16 +828,14 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
             : -1;
         int removedCount = boardTracker is { Model.HasExactTopology: true } ? boardTracker.RemovedIds.Count : 0;
         int totalModelTiles = boardTracker is { Model.HasExactTopology: true } ? boardTracker.Model.Tiles.Count : 0;
-        bool lastDailyPair = next.Mode == GameMode.DailyClassic
-            && (state.Board.Faces.Length <= 2 || (totalModelTiles > 0 && removedCount >= totalModelTiles));
-        bool goldenGoal = IsGoalCompletionMove(next.Mode, live, next, isGoldMove, remainingModelGold,
-            state.Board.Faces.Length, removedCount, totalModelTiles) && next.Mode == GameMode.GoldenTiles;
-        bool matchGoal = IsGoalCompletionMove(next.Mode, live, next, isGoldMove, remainingModelGold,
-            state.Board.Faces.Length, removedCount, totalModelTiles) && next.Mode == GameMode.MatchAttack;
-        bool scoreGoal = IsGoalCompletionMove(next.Mode, live, next, isGoldMove, remainingModelGold,
-            state.Board.Faces.Length, removedCount, totalModelTiles) && next.Mode == GameMode.ScoreAttack;
-        bool lightningGoal = IsGoalCompletionMove(next.Mode, live, next, isGoldMove, remainingModelGold,
-            state.Board.Faces.Length, removedCount, totalModelTiles) && next.Mode == GameMode.LightningTiles;
+        ChallengeModePolicy nextPolicy = ChallengeModePolicy.For(next.Mode);
+        bool isGoalMove = nextPolicy.IsGoalCompletionMove(live, next, isGoldMove, remainingModelGold,
+            state.Board.Faces.Length, removedCount, totalModelTiles);
+        bool lastDailyPair = next.Mode == GameMode.DailyClassic && isGoalMove;
+        bool goldenGoal = next.Mode == GameMode.GoldenTiles && isGoalMove;
+        bool matchGoal = next.Mode == GameMode.MatchAttack && isGoalMove;
+        bool scoreGoal = next.Mode == GameMode.ScoreAttack && isGoalMove;
+        bool lightningGoal = next.Mode == GameMode.LightningTiles && isGoalMove;
         bool planCompleted = activeOfflinePlan is { FullClear: true } && offlinePlanStep >= activeOfflinePlan.Steps.Length;
         bool nextPlanStepIsGold = false;
         if (next.Mode == GameMode.GoldenTiles && activeOfflinePlan is not null
@@ -859,13 +846,8 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
             nextPlanStepIsGold = (uint)npa < (uint)modelTiles.Count && modelTiles[npa].Kind == FaceKind.Gold
                 || (uint)npb < (uint)modelTiles.Count && modelTiles[npb].Kind == FaceKind.Gold;
         }
-        bool nearEnd = lastDailyPair || goldenGoal || matchGoal || scoreGoal || lightningGoal || planCompleted
-            || next.Remaining is <= 4
-            || (next.Mode == GameMode.GoldenTiles && (nextPlanStepIsGold || activeOfflinePlan is not { FullClear: true })
-                && ((next.Target > 0 && next.Progress >= next.Target - 1) || remainingModelGold is >= 0 and <= 2))
-            || (next.Mode == GameMode.ScoreAttack && next.Target > 0 && next.Score >= next.Target - 500)
-            || (next.Mode == GameMode.MatchAttack && next.Target > 0 && next.Progress >= next.Target - 1)
-            || (next.Mode == GameMode.LightningTiles && live.Counters.Length <= 1);
+        bool nearEnd = nextPolicy.IsNearEnd(live, next, isGoalMove, planCompleted,
+            nextPlanStepIsGold, activeOfflinePlan is { FullClear: true }, remainingModelGold);
 
         if (!alreadySettled && CanUseMcFastLane(deadEndMemory.BoardModel.IsFullDealSeeded,
             lockedProjection is { TileWidth: > 0 }, activeOfflinePlan, offlinePlanStep,
@@ -1306,7 +1288,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
     }
 
     private static bool Timed(GameMode mode)
-        => mode is GameMode.LightningTiles or GameMode.MatchAttack or GameMode.ScoreAttack;
+        => ChallengeModePolicy.For(mode).IsTimed;
 
     private bool IsCascadeOrWin(PixelImage frame, GameMode mode)
         => hudReader.IsWin(frame, mode, token)
@@ -1323,18 +1305,8 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
     internal static bool IsGoalCompletionMove(GameMode mode, Hud live, Hud next,
         bool isSpecialOrGoldMove, int remainingModelGold, int facesBeforeMove,
         int removedCount, int totalModelTiles)
-        => mode switch
-        {
-            GameMode.DailyClassic => facesBeforeMove <= 2 || (totalModelTiles > 0 && removedCount >= totalModelTiles),
-            GameMode.GoldenTiles => (next.Target > 0
-                && (next.Progress >= next.Target || (isSpecialOrGoldMove && live.Progress >= next.Target - 1)))
-                || (isSpecialOrGoldMove && remainingModelGold == 0),
-            GameMode.MatchAttack => next.Target > 0
-                && (next.Progress >= next.Target || live.Progress >= next.Target - 1),
-            GameMode.ScoreAttack => next.Target > 0 && next.Score >= next.Target,
-            GameMode.LightningTiles => live.Counters.Length == 1 && isSpecialOrGoldMove && next.Counters.Length == 0,
-            _ => false
-        };
+        => ChallengeModePolicy.For(mode).IsGoalCompletionMove(live, next, isSpecialOrGoldMove,
+            remainingModelGold, facesBeforeMove, removedCount, totalModelTiles);
 
     private static int CountRemainingModelTiles(KnownBoardModel.RunTracker tracker, FaceKind kind)
     {
@@ -1383,7 +1355,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
 
     private State ReadBoard(PixelImage image, Hud hud, bool recovery = false)
     {
-        bool allowGold = hud.Mode is GameMode.GoldenTiles or GameMode.Auto;
+        bool allowGold = ChallengeModePolicy.For(hud.Mode).AllowGoldFaces;
         bool[]? removedSlots = lockedLayout is not null && boardTracker is not null
             ? boardTracker.BuildRemovedArray(lockedLayout.Slots.Length)
             : null;
@@ -1712,15 +1684,15 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
     }
 
     internal static bool ShouldContinueWarning(GameMode mode, bool looksLikeNoMovesPanel, bool confirmedDeadEnd)
-        => mode == GameMode.LightningTiles && looksLikeNoMovesPanel && !confirmedDeadEnd;
+        => ChallengeModePolicy.For(mode).HasLightningWarningPopup && looksLikeNoMovesPanel && !confirmedDeadEnd;
 
     private bool IsDeadEndOrNonLightningNoMoves(PixelImage image, GameMode mode)
         => ConfirmedDeadEnd(image)
-            || (mode != GameMode.LightningTiles && HudReader.LooksLikeNoMovesPanel(image));
+            || (!ChallengeModePolicy.For(mode).HasLightningWarningPopup && HudReader.LooksLikeNoMovesPanel(image));
 
     private bool TryContinueWarning(ref State state, Branch branch, PixelImage image)
     {
-        if (state.Hud.Mode != GameMode.LightningTiles || ConfirmedDeadEnd(image)) return false;
+        if (!ChallengeModePolicy.For(state.Hud.Mode).HasLightningWarningPopup || ConfirmedDeadEnd(image)) return false;
         GameScreen screen = GameScreen.Read(new GameTextReader(), image, token);
         Point resume = screen.ContinueGame() is { } button
             ? GameScreen.Center(button)
@@ -1821,7 +1793,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
         }
 
         // Record all currently visible paired tiles & their up/down/left/right neighbors on the unobstructed dead-end board.
-        bool allowGold = deadState.Hud.Mode is GameMode.GoldenTiles or GameMode.Auto;
+        bool allowGold = ChallengeModePolicy.For(deadState.Hud.Mode).AllowGoldFaces;
         BoardView deadBoard = covered || deadState.Board.Faces.Length == 0
             ? boardReader.Read(collapsed, board, settings.Theme, settings.Style, token,
                 deadState.Hud.ThemeSampleY, deadState.Hud.Counters, allowGold: allowGold)
@@ -2084,28 +2056,10 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
             .Select(match => match.Face).FirstOrDefault();
 
     internal static bool SameProgress(Hud a, Hud b)
-        => a.Remaining == b.Remaining && a.Matches == b.Matches
-            && (!a.Target.HasValue || !b.Target.HasValue || a.Target == b.Target)
-            && (a.Progress == b.Progress
-                || (!b.Progress.HasValue && a.Progress.HasValue)
-                || (a.Mode == GameMode.ScoreAttack
-                    && a.Progress.HasValue && b.Progress.HasValue && a.Progress >= b.Progress))
-            && (a.Mode != GameMode.LightningTiles
-                || (a.Counters.Length == b.Counters.Length
-                    && a.Counters.Sum(c => c.MovesLeft) == b.Counters.Sum(c => c.MovesLeft)))
-            && (a.Mode is GameMode.DailyClassic or GameMode.ScoreAttack or GameMode.LightningTiles
-                || a.Progress.HasValue && b.Progress.HasValue
-                || a.Score == b.Score || (!b.Score.HasValue && a.Score.HasValue));
+        => ChallengeModePolicy.For(a.Mode).SameProgress(a, b);
 
     internal static bool Accepted(Hud before, Hud after)
-        => before.Remaining is { } count ? after.Remaining == count - 2
-            : before.Mode == GameMode.LightningTiles && before.Counters.Length > 0
-                ? after.Counters.Length < before.Counters.Length
-                    || after.Counters.Any(a => before.Counters.Any(b => LightningReader.HueDistance(a.Hue, b.Hue) <= 20
-                        && a.MovesLeft == b.MovesLeft - 1))
-                : before.Mode == GameMode.MatchAttack && before.Progress.HasValue
-                    ? after.Progress > before.Progress
-                    : after.Score > before.Score || after.Progress > before.Progress;
+        => ChallengeModePolicy.For(before.Mode).AcceptedMove(before, after);
 
     // A missed undo used to end the challenge even when pairs were still on the board.
     internal static bool ResumeAfterUnverifiedUndo(int liveMoves, int rescues)
@@ -2212,7 +2166,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
                 using var resumed = WaitForFrame();
                 image = WaitForSettledBoard(new PixelImage(resumed), state.Hud.Board);
             }
-            bool allowGold = state.Hud.Mode is GameMode.GoldenTiles or GameMode.Auto;
+            bool allowGold = ChallengeModePolicy.For(state.Hud.Mode).AllowGoldFaces;
             BoardView deadBoard = deadEndCard && state.Board.Faces.Length > 0
                 ? state.Board
                 : boardReader.Read(image, state.Hud.Board, settings.Theme, settings.Style, token,
@@ -2236,7 +2190,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
             if (hudReader.Read(image, settings.Mode, CancellationToken.None) is not { } hud) return;
             BoardView visible = boardReader.Read(image, hud.Board, settings.Theme, settings.Style,
                 CancellationToken.None, hud.ThemeSampleY, hud.Counters,
-                recovery: true, allowGold: hud.Mode == GameMode.GoldenTiles);
+                recovery: true, allowGold: ChallengeModePolicy.For(hud.Mode).AllowGoldFaces);
             deadEndMemory.RecordDeadEnd(visible, hud.Board, hud.Mode);
             boardTracker?.MarkDeadEnd(visible, hud.Board);
             var pivots = RecordFailedFrontier(deadEndMemory, history);
@@ -2391,7 +2345,7 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
         Move[] moves = state.Moves;
         if (hud is not null)
         {
-            bool allowGold = hud.Mode is GameMode.GoldenTiles or GameMode.Auto;
+            bool allowGold = ChallengeModePolicy.For(hud.Mode).AllowGoldFaces;
             board = boardReader.Read(image, hud.Board, settings.Theme, settings.Style, token,
                 hud.ThemeSampleY, hud.Counters, allowGold: allowGold);
             moves = MovePlanner.Find(board, hud.Mode, token, hud.Counters);
