@@ -41,7 +41,12 @@ internal static class DailyCommand
         CalendarDay[]? overview = null;
         WindowsDesktop? desktop = null;
         nint handle = 0;
-        string outputDirectory = Path.Combine(Path.GetTempPath(), "mahjong-sweep");
+        string outputDirectory = DefaultOutputDirectory();
+        TextWriter originalMessages = messages;
+        TextWriter originalError = Console.Error;
+        bool replacedConsoleError = false;
+        StreamWriter? logWriter = null;
+        string? logPath = null;
         try
         {
             Options parsed = Parse(args, today);
@@ -49,6 +54,20 @@ internal static class DailyCommand
             bool dryRun = parsed.DryRun;
             TimeSpan navigation = parsed.Navigation;
             outputDirectory = parsed.OutputDirectory;
+            if (!dryRun)
+            {
+                Directory.CreateDirectory(outputDirectory);
+                logPath = Path.Combine(outputDirectory, $"daily-{first:yyyy-MM}.log");
+                logWriter = new StreamWriter(logPath, append: true, System.Text.Encoding.UTF8) { AutoFlush = true };
+                var tee = new TeeTextWriter(originalMessages, logWriter);
+                messages = tee;
+                if (ReferenceEquals(originalMessages, originalError))
+                {
+                    Console.SetError(tee);
+                    replacedConsoleError = true;
+                }
+                messages.WriteLine($"=== {DateTime.Now:yyyy-MM-dd HH:mm:ss} args: {string.Join(' ', args)} ===");
+            }
             desktop = new WindowsDesktop();
             WindowPosition position = desktop.WaitForGame(TimeSpan.FromSeconds(settings.TimeoutSeconds), token, activate: settings.Activate);
             handle = position.Handle;
@@ -371,11 +390,17 @@ internal static class DailyCommand
             messages.Flush();
             return Finish("stopped", exception.Message, results.Count == 0 ? 2 : 1);
         }
+        finally
+        {
+            if (replacedConsoleError) Console.SetError(originalError);
+            logWriter?.Dispose();
+        }
 
         int Finish(string status, string? reason, int exitCode)
         {
             var (path, json) = WriteReport(status, reason);
             messages.WriteLine($"Report: {path}");
+            if (logPath is not null) messages.WriteLine($"Log: {logPath}");
             messages.Flush();
             output.WriteLine(json);
             output.Flush();
@@ -409,6 +434,10 @@ internal static class DailyCommand
             string pending = Path.Combine(outputDirectory, "daily-report.tmp");
             File.WriteAllText(pending, json);
             File.Move(pending, path, overwrite: true);
+            string monthPath = Path.Combine(outputDirectory, $"daily-report-{first:yyyy-MM}.json");
+            string monthPending = Path.Combine(outputDirectory, $"daily-report-{first:yyyy-MM}.tmp");
+            File.WriteAllText(monthPending, json);
+            File.Move(monthPending, monthPath, overwrite: true);
             return (path, json);
         }
     }
@@ -423,12 +452,20 @@ internal static class DailyCommand
             throw new InvalidOperationException("The local date changed during the calendar batch. Start a new scan.");
     }
 
+    internal static string DefaultOutputDirectory()
+    {
+        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        return !string.IsNullOrWhiteSpace(localAppData)
+            ? Path.Combine(localAppData, "MahjongPilot", "daily")
+            : Path.Combine(Path.GetTempPath(), "mahjong-sweep");
+    }
+
     internal static Options Parse(string[] args, DateOnly today)
     {
         bool all = false, dryRun = false;
         DateOnly? singleDate = null;
         TimeSpan navigation = TimeSpan.FromSeconds(45);
-        string outputDirectory = Path.Combine(Path.GetTempPath(), "mahjong-sweep");
+        string outputDirectory = DefaultOutputDirectory();
         var play = new List<string>();
         for (int index = 0; index < args.Length; index++)
         {
@@ -491,6 +528,35 @@ internal static class DailyCommand
         {
             // Best effort: the window may be gone, the desktop locked, or the disk unavailable.
             // The exception text in the report is the useful record.
+        }
+    }
+
+    private sealed class TeeTextWriter(TextWriter primary, TextWriter secondary) : TextWriter
+    {
+        public override System.Text.Encoding Encoding => primary.Encoding;
+
+        public override void Write(char value)
+        {
+            primary.Write(value);
+            secondary.Write(value);
+        }
+
+        public override void Write(string? value)
+        {
+            primary.Write(value);
+            secondary.Write(value);
+        }
+
+        public override void WriteLine(string? value)
+        {
+            primary.WriteLine(value);
+            secondary.WriteLine(value);
+        }
+
+        public override void Flush()
+        {
+            primary.Flush();
+            secondary.Flush();
         }
     }
 }

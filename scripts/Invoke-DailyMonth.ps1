@@ -6,6 +6,7 @@ param(
     [ValidateRange(60, 36000)][int] $BudgetSeconds = 1800,
     [ValidateRange(0, 100)][int] $Restarts = 10,
     [switch] $Hints,
+    [switch] $McAssist,
     [string] $Output,
     [switch] $ClockWorker,
     [int] $OwnerProcessId
@@ -114,6 +115,7 @@ try {
     $dateOption = if ($Day) { '--date "{0:yyyy-MM}-{1:00}"' -f $target, $Day } else { '--all-unfinished' }
     $gameArguments = '"{0}" daily {1} --theme tranquility --style standard --activate --timeout-seconds 45 --backtracks 45 --restarts {2} --output "{3}"' -f $dll, $dateOption, $Restarts, $attempt
     if ($Hints) { $gameArguments += ' --hints' }
+    if ($McAssist) { $gameArguments += ' --mc-assist' }
     $game = Start-Process dotnet -PassThru -WindowStyle Hidden -ArgumentList $gameArguments -RedirectStandardOutput (Join-Path $attempt 'solver.json') -RedirectStandardError (Join-Path $attempt 'solver.log')
     Write-Output $attempt
     while (-not $game.WaitForExit(500)) {
