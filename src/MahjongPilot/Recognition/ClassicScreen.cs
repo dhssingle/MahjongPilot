@@ -5,31 +5,102 @@ namespace MahjongPilot.Recognition;
 
 internal static class ClassicScreen
 {
-    internal static readonly string[] ExpertLayouts =
-    ["战士", "流动", "半球", "楔子", "龙", "复杂", "鳄鱼", "荆棘", "小孔",
-        "金字塔", "幻觉", "波浪", "痛苦", "球体", "旗帜", "飘浮", "连接", "浅碟"];
+    public static bool IsSelection(GameScreen screen) => Has(screen, screen.Area(.11, .02, .45, .12),
+        "选择牌局", "選擇牌局", "selectpuzzle", "choosepuzzle")
+        || Find(screen, screen.Area(.11, .02, .45, .12), "Select Puzzle", "Choose Puzzle") is not null;
 
-    public static bool IsSelection(GameScreen screen) => Has(screen, screen.Area(.11, .03, .45, .12),
-        "选择牌局", "選擇牌局", "selectpuzzle", "choosepuzzle");
-
-    public static Rectangle? ExpertTab(GameScreen screen)
-        => IsSelection(screen) && Has(screen, screen.Area(.68, .115, .95, .205), "专家", "專家", "expert")
-            ? screen.Area(.745, .147, .91, .19) : null;
-
-    public static bool ExpertSelected(GameScreen screen)
+    public static Rectangle? DifficultyTab(GameScreen screen, ClassicDifficulty difficulty)
     {
-        if (ExpertTab(screen) is null) return false;
-        Rgb background = Sample(screen.Image, .068, .851);
-        return background.Blue > background.Green + 35 && background.Red > background.Green + 35;
+        if (!IsSelection(screen)) return null;
+        double x = .16 + .222 * (int)difficulty;
+        string[] labels = difficulty switch
+        {
+            ClassicDifficulty.Easy => ["简单", "簡單", "Easy"],
+            ClassicDifficulty.Medium => ["中等", "Medium"],
+            ClassicDifficulty.Hard => ["困难", "困難", "Hard"],
+            _ => ["专家", "專家", "Expert"]
+        };
+        var area = screen.Area(x - .13, .09, x + .12, .20);
+        return Has(screen, area, labels) || Find(screen, area, labels) is not null
+            ? screen.Area(x - .04, .14, x + .04, .17) : null;
     }
 
-    public static Rectangle? ExpertLayout(GameScreen screen, int index)
+    public static bool Selected(GameScreen screen, ClassicDifficulty difficulty)
     {
-        if (!ExpertSelected(screen)) return null;
-        double x = .1134 + .1547 * (index % 6);
-        // The cards are square. The gap and card sizes scale with window width.
-        double y = .222 + screen.Image.Width / (double)screen.Image.Height * (.067 + .155 * (index / 6));
-        return screen.Area(x - .03, y - .024, x + .03, y + .024);
+        if (!IsSelection(screen)) return false;
+        // The narrow gutter beside the cards keeps the active tab's color while scrolling.
+        var (r, g, b) = Sample(screen.Image, .036, .5);
+        return difficulty switch
+        {
+            ClassicDifficulty.Easy => g > r + 25 && g > b + 50,
+            ClassicDifficulty.Medium => r >= g && r < g + 48 && g > b + 55,
+            ClassicDifficulty.Hard => r > g + 50 && r > b + 50,
+            ClassicDifficulty.Expert => b > g + 35 && r > g + 35,
+            _ => false
+        };
+    }
+
+    // Switching tabs preserves the scroll offset. Infer the first row's center
+    // from recognized captions instead of assuming the grid starts at the top.
+    public static (Rectangle? Card, int Scroll) LocateLayout(GameScreen screen, ClassicLayout layout)
+    {
+        if (!Selected(screen, layout.Difficulty)) return default;
+        int width = screen.Image.Width, height = screen.Image.Height;
+        var page = ClassicLayout.For(layout.Difficulty);
+        const double pitch = .1547;
+        var origins = new List<double>();
+        foreach (var (caption, bottom) in CaptionRows(screen))
+        {
+            foreach (var item in page)
+            {
+                string name = item.Name.Replace(" ", "");
+                // 螺旋 is shared by two rows. "Angles" is also part of "Triangles".
+                if ((name.Length > 1 && name != "螺旋" && caption.Contains(name, StringComparison.Ordinal))
+                    || (item.Key != "angles" && caption.Contains(item.Key.Replace("_", ""), StringComparison.OrdinalIgnoreCase)))
+                    origins.Add(bottom - width * (.071 + pitch * item.Row));
+            }
+        }
+        if (origins.Count < 2 || origins.Max() - origins.Min() > width * .02) return default;
+        double y = (origins.Average() + width * pitch * layout.Row) / height;
+        if (y < .25) return (null, 3);
+        if (y > .91) return (null, -3);
+        double x = .1134 + pitch * layout.Column;
+        var card = screen.Area(x - .03, y - .024, x + .03, y + .024);
+        // Reject empty cells in a partial last row or an incomplete download.
+        Rgb background = Sample(screen.Image, .036, y);
+        for (int px = card.Left; px < card.Right; px += 3)
+            if (screen.Image[px, GameScreen.Center(card).Y].Difference(background) > 35)
+                return (card, 0);
+        return default;
+    }
+
+    private static IEnumerable<(string Caption, int Bottom)> CaptionRows(GameScreen screen)
+    {
+        // A horizontal strip of solid background follows each row of square cards.
+        // Reading only the captions avoids treating the tile previews as text.
+        var image = screen.Image;
+        int width = image.Width, gap = 0;
+        for (int y = image.Height / 4; y < image.Height * .98; y++)
+        {
+            Rgb gutter = image[(int)(.036 * width), y];
+            int differences = 0;
+            for (int x = (int)(width * .053); x < width * .944; x += Math.Max(1, width / 300))
+                if (image[x, y].Difference(gutter) > 25 && ++differences > 4) break;
+            if (differences > 4)
+            {
+                gap = 0;
+                continue;
+            }
+            if (++gap != Math.Max(2, width / 120)) continue;
+            int bottom = y - gap + 1;
+            var strip = new Rectangle((int)(width * .046), bottom - (int)(width * .030),
+                (int)(width * .91), (int)(width * .027));
+            string caption = screen.Reader is { } reader
+                ? reader.ReadScaledText(image, strip, screen.Token, scale: width <= 2000 ? 2 : 1)
+                : string.Concat(screen.TextLines.SelectMany(line => line)
+                    .Where(word => strip.Contains(GameScreen.Center(word.Bounds))).Select(word => word.Text));
+            yield return (caption, bottom);
+        }
     }
 
     public static Rectangle? Menu(GameScreen screen) => Find(screen, screen.Area(0, 0, .09, .13), "菜单", "選單", "menu");
