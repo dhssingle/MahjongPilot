@@ -3,7 +3,6 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.Globalization;
 using System.Text.Json;
-using System.Text.Json.Serialization;
 using MahjongPilot.Capture;
 using MahjongPilot.Recognition;
 
@@ -409,26 +408,18 @@ internal static class DailyCommand
 
         (string Path, string Json) WriteReport(string status, string? reason)
         {
-            var report = new
-            {
-                Status = status,
-                Month = first.ToString("yyyy-MM", CultureInfo.InvariantCulture),
-                Completed = results.Count(result => result.Status == "completed"),
-                AlreadyComplete = results.Count(result => result.Status == "alreadyComplete"),
-                Failed = results.Count(result => result.Status == "failed"),
-                Unverified = results.Count(result => result.Status == "unverified"),
-                Unavailable = results.Count(result => result.Status == "unavailable"),
-                Results = results,
-                Calendar = status == "dryRun" ? overview?.Select(day => new { day.Date, day.Availability }).ToArray() : null,
-                Unscanned = dates.Where(date => !scanned.Contains(date)).ToArray(),
-                Reason = reason,
-                ElapsedMilliseconds = timer.Elapsed.TotalMilliseconds
-            };
-            string json = JsonSerializer.Serialize(report, new JsonSerializerOptions
-            {
-                WriteIndented = true,
-                Converters = { new JsonStringEnumConverter() }
-            });
+            var report = new DailyReport(status, first.ToString("yyyy-MM", CultureInfo.InvariantCulture),
+                Completed: results.Count(result => result.Status == "completed"),
+                AlreadyComplete: results.Count(result => result.Status == "alreadyComplete"),
+                Failed: results.Count(result => result.Status == "failed"),
+                Unverified: results.Count(result => result.Status == "unverified"),
+                Unavailable: results.Count(result => result.Status == "unavailable"),
+                Results: results,
+                Calendar: status == "dryRun" ? overview?.Select(day => new ReportDay(day.Date, day.Availability)).ToArray() : null,
+                Unscanned: dates.Where(date => !scanned.Contains(date)).ToArray(),
+                Reason: reason,
+                ElapsedMilliseconds: timer.Elapsed.TotalMilliseconds);
+            string json = JsonSerializer.Serialize(report, ReportJson.Default.DailyReport);
             Directory.CreateDirectory(outputDirectory);
             string path = Path.Combine(outputDirectory, "daily-report.json");
             string pending = Path.Combine(outputDirectory, "daily-report.tmp");

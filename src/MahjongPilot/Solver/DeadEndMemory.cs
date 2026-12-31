@@ -1,7 +1,6 @@
 using System.Drawing;
 using System.Globalization;
 using System.Text.Json;
-using System.Text.Json.Serialization.Metadata;
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
@@ -28,10 +27,6 @@ internal sealed class DeadEndMemory
     private readonly HashSet<string> failedChoices = [];
     private readonly HashSet<string> searchFrontier = [];
     private string[] searchRoute = [];
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        TypeInfoResolver = new DefaultJsonTypeInfoResolver()
-    };
     private static readonly ConcurrentDictionary<string, object> PersistenceLocks = [];
     private static readonly ConcurrentDictionary<string, long> PersistenceVersions = [];
     private long lastSyncedVersion = -1;
@@ -159,7 +154,7 @@ internal sealed class DeadEndMemory
         MarkDirtyOrPersist();
     }
 
-    private sealed record Persisted(
+    internal sealed record Persisted(
         string[] ObservedStates,
         string[] FailedEdges,
         string[] ConfirmedEdges,
@@ -181,7 +176,7 @@ internal sealed class DeadEndMemory
             {
                 Persisted? saved;
                 using (FileStream stream = File.OpenRead(fullPath))
-                    saved = JsonSerializer.Deserialize<Persisted>(stream, JsonOptions);
+                    saved = JsonSerializer.Deserialize(stream, RouteJson.Default.Persisted);
                 if (saved is null) return;
                 MergePersisted(saved);
                 UpdateSyncMetadata(fullPath);
@@ -254,7 +249,7 @@ internal sealed class DeadEndMemory
                         hotspots.ToArray(), BoardModel.HasTiles ? BoardModel.ToSnapshot() : null,
                         exhaustedStates.ToArray());
                     using (FileStream stream = File.Create(temporary))
-                        JsonSerializer.Serialize(stream, saved, JsonOptions);
+                        JsonSerializer.Serialize(stream, saved, RouteJson.Default.Persisted);
                     File.Move(temporary, fullPath, true);
                     long version = PersistenceVersions.AddOrUpdate(fullPath, 1, static (_, v) => v + 1);
                     UpdateSyncMetadata(fullPath, version);
@@ -340,7 +335,7 @@ internal sealed class DeadEndMemory
         {
             Persisted? disk;
             using (FileStream stream = File.OpenRead(fullPath))
-                disk = JsonSerializer.Deserialize<Persisted>(stream, JsonOptions);
+                disk = JsonSerializer.Deserialize(stream, RouteJson.Default.Persisted);
             if (disk is not null) MergePersisted(disk);
         }
         catch (JsonException error)

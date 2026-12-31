@@ -2,7 +2,6 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
 using System.Text.Json;
-using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using MahjongPilot.Capture;
 using MahjongPilot.Recognition;
@@ -21,12 +20,6 @@ internal static class McEvalCommand
     private static readonly Regex FilePattern = new(
         @"^(?<date>\d{4}-\d{2}-\d{2})-(?<mode>[A-Za-z-]+)\.png$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        WriteIndented = true,
-        Converters = { new JsonStringEnumConverter() }
-    };
 
     internal sealed record Options(
         string? ImagePath,
@@ -80,7 +73,7 @@ internal static class McEvalCommand
         {
             ImageEvalResult? result = EvaluateImage(opts.ImagePath, opts.Date!.Value, opts.Mode, opts.Theme, opts.Style, messages, token);
             if (result is null) return 2;
-            output.WriteLine(JsonSerializer.Serialize(result, JsonOptions));
+            output.WriteLine(JsonSerializer.Serialize(result, ReportJson.Default.ImageEvalResult));
             return 0;
         }
         if (opts.DirectoryPath is not null)
@@ -191,17 +184,12 @@ internal static class McEvalCommand
         int totalNameExact = results.Sum(r => r.NameExactMatches);
         int totalKindExact = results.Sum(r => r.KindExactMatches);
 
-        var summary = new
-        {
-            Directory = dir,
-            ImagesEvaluated = results.Count,
-            TotalMatchedSlots = totalMatched,
-            OverallNameAccuracy = totalNameTotal > 0 ? Math.Round(totalNameExact / (double)totalNameTotal, 4) : 0.0,
-            OverallKindAccuracy = totalMatched > 0 ? Math.Round(totalKindExact / (double)totalMatched, 4) : 0.0,
-            AvgRmsErrorPx = results.Count > 0 ? Math.Round(results.Average(r => r.RmsErrorPx), 2) : 0.0,
-            Results = results
-        };
-        output.WriteLine(JsonSerializer.Serialize(summary, JsonOptions));
+        var summary = new AuditReport(dir, results.Count, totalMatched,
+            OverallNameAccuracy: totalNameTotal > 0 ? Math.Round(totalNameExact / (double)totalNameTotal, 4) : 0.0,
+            OverallKindAccuracy: totalMatched > 0 ? Math.Round(totalKindExact / (double)totalMatched, 4) : 0.0,
+            AvgRmsErrorPx: results.Count > 0 ? Math.Round(results.Average(r => r.RmsErrorPx), 2) : 0.0,
+            Results: results);
+        output.WriteLine(JsonSerializer.Serialize(summary, ReportJson.Default.AuditReport));
         return results.Count > 0 ? 0 : 2;
     }
 
@@ -360,14 +348,9 @@ internal static class McEvalCommand
                 pureVisionSim && total > 0 ? Math.Round(solvedSim / (double)total, 4) : null));
         }
 
-        var report = new
-        {
-            Month = $"{year:0000}-{month:00}",
-            TotalDeals = deals.Length,
-            ElapsedMs = Math.Round(sw.Elapsed.TotalMilliseconds, 1),
-            Modes = byMode
-        };
-        output.WriteLine(JsonSerializer.Serialize(report, JsonOptions));
+        var report = new BenchmarkReport($"{year:0000}-{month:00}", deals.Length,
+            Math.Round(sw.Elapsed.TotalMilliseconds, 1), byMode);
+        output.WriteLine(JsonSerializer.Serialize(report, ReportJson.Default.BenchmarkReport));
         return 0;
     }
 

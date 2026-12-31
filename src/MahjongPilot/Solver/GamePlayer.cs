@@ -2351,35 +2351,15 @@ internal sealed class GamePlayer(WindowsDesktop desktop, WindowPosition window, 
             moves = MovePlanner.Find(board, hud.Mode, token, hud.Counters);
         }
 
-        var record = new
-        {
-            Reason = reason,
-            Mode = (hud ?? state.Hud).Mode.ToString(),
-            Screenshot = png,
-            Faces = board.Faces.Select(face => new
-            {
-                face.Bounds.X,
-                face.Bounds.Y,
-                face.Bounds.Width,
-                face.Bounds.Height,
-                Kind = face.Kind.ToString(),
-                face.Available,
-                Label = MovePlanner.DescribeFace(face),
-                face.Rank
-            }),
-            Moves = moves.Select(move => new
-            {
-                First = MovePlanner.DescribeFace(move.First),
-                Second = MovePlanner.DescribeFace(move.Second),
-                Ax = move.A.X,
-                Ay = move.A.Y,
-                Bx = move.B.X,
-                By = move.B.Y,
-                Distance = Math.Round(move.Distance, 4)
-            })
-        };
+        var record = new UnresolvedReport(reason, (hud ?? state.Hud).Mode.ToString(), png,
+            board.Faces.Select(face => new UnresolvedFace(face.Bounds.X, face.Bounds.Y,
+                face.Bounds.Width, face.Bounds.Height, face.Kind.ToString(), face.Available,
+                MovePlanner.DescribeFace(face), face.Rank)).ToArray(),
+            moves.Select(move => new UnresolvedMove(MovePlanner.DescribeFace(move.First),
+                MovePlanner.DescribeFace(move.Second), move.A.X, move.A.Y, move.B.X, move.B.Y,
+                Math.Round(move.Distance, 4))).ToArray());
         string json = stem + ".json";
-        File.WriteAllText(json, JsonSerializer.Serialize(record, new JsonSerializerOptions { WriteIndented = true }));
+        File.WriteAllText(json, JsonSerializer.Serialize(record, ReportJson.Default.UnresolvedReport));
         Console.Error.WriteLine($"Saved unresolved board {png}");
         return png;
     }
