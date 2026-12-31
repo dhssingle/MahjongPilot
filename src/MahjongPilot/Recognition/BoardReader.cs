@@ -247,6 +247,8 @@ internal sealed class BoardReader
                 faces[i] = face with { Bounds = frame, Pattern = ReadPattern(image, frame, style), Name = null, NameScore = 0 };
                 realigned = true;
             }
+            if (theme == Theme.Underwater)
+                realigned |= AlignUnderwaterFrames(image, boardArea, faces, style);
             if (realigned)
             {
                 RefineBoardAvailability(image, faces, theme);
@@ -297,8 +299,51 @@ internal sealed class BoardReader
         return new BoardView(theme, ordered, width, alignment);
     }
 
+    // On stacked underwater tiles, the pale lower bevel can be mistaken for the
+    // next tile's top. Look for a dark-to-light transition across the whole rim.
+    private static bool AlignUnderwaterFrames(PixelImage image, Rectangle area, List<Face> faces, TileStyle style)
+    {
+        bool changed = false;
+        for (int i = 0; i < faces.Count; i++)
+        {
+            var face = faces[i];
+            if (face is not { Kind: FaceKind.Regular, Available: true, Shape: < 190 }) continue;
+            var bounds = face.Bounds;
+            int radius = bounds.Height / 3;
+            int top = bounds.Top, best = 4;
+            for (int y = Math.Max(area.Top + 2, bounds.Top - radius);
+                y <= Math.Min(area.Bottom - bounds.Height, bounds.Top + radius); y++)
+            {
+                int votes = 0;
+                for (int j = 1; j <= 7; j++)
+                {
+                    int x = bounds.X + bounds.Width * j / 8;
+                    Rgb p = image[x, y];
+                    if (p.Lightness >= 200 && p.Lightness - image[x, y - 2].Lightness >= 32
+                        && Classify(p, Theme.Underwater) == (FaceKind.Regular, true)) votes++;
+                }
+                if (votes <= best) continue;
+                best = votes;
+                top = y;
+            }
+            if (Math.Abs(top - bounds.Top) <= bounds.Height / 10) continue;
+            var aligned = bounds with { Y = top };
+            if (faces.Any(other => other != face && Overlap(other.Bounds, aligned) > .42)) continue;
+            faces[i] = face with { Bounds = aligned, Pattern = ReadPattern(image, aligned, style), Name = null, NameScore = 0 };
+            changed = true;
+        }
+        return changed;
+    }
+
     internal static void RemoveUnconfirmedFlowers(PixelImage image, List<Face> faces, Theme theme, TileStyle style)
     {
+        if (theme == Theme.Underwater && style != TileStyle.Large)
+        {
+            // The illuminated seabed can pass the cyan season-tile probe in an empty slot.
+            faces.RemoveAll(face => face is { Kind: FaceKind.Amber or FaceKind.Green, Available: true, Name: null }
+                && TileReader.QuickTemplateScore(image, face.Bounds, face.Kind, theme, style) < .40f);
+            return;
+        }
         if (theme != Theme.Tranquility || style == TileStyle.Large) return;
 
         // Grass visible through empty slots passes the green color probe. Keep the
@@ -502,6 +547,9 @@ internal sealed class BoardReader
             Face f = faces[i];
             if (f.Available && f.Kind == FaceKind.Regular)
             {
+                // A shifted marine icon may look like a different animal. Re-detect the frames
+                // if the projected crop cannot establish a reliable match.
+                if (theme == Theme.Underwater && f.NameScore < .45f) return null;
                 checkedReg++;
                 if (!string.IsNullOrEmpty(f.Name) && f.NameScore >= 0.55f) namedReg++;
             }

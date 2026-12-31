@@ -263,6 +263,9 @@ internal static class MovePlanner
                 bool wildcard = a.Kind == b.Kind && a.Kind is FaceKind.Amber or FaceKind.Green;
                 if (a.Kind != b.Kind) continue;
                 bool namesDisagree = NamesDisagree(a, b);
+                // Different marine icons often share a very similar pale frame and silhouette.
+                if (board.Theme == Theme.Underwater && namesDisagree)
+                    continue;
                 bool namedPair = NamesAgree(a, b);
                 if (a.Rank.HasValue && b.Rank.HasValue && a.Rank != b.Rank) continue;
                 if ((a.Rank.HasValue || b.Rank.HasValue) && a.RankHue is { } hueA && b.RankHue is { } hueB

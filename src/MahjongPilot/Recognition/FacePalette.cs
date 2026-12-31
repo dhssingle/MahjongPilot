@@ -88,6 +88,14 @@ internal static class FacePalette
         if (result.Count >= 2)
         {
             int nominal = result.Select(c => c.Bounds.Width).Order().ElementAt(result.Count / 2);
+            if (theme == Theme.Underwater)
+            {
+                // Blue bevels often split off one or both sides of a bright tile.
+                // Estimate the scale from intact frames before recovering clipped ones.
+                var intact = result.Where(c => c.Bounds.Height <= c.Bounds.Width * 1.43
+                    && c.Bounds.Width <= nominal * 1.4).Select(c => c.Bounds.Width).Order().ToArray();
+                if (intact.Length >= 2) nominal = intact[intact.Length / 2];
+            }
             double expectedHeight = nominal * 1.355;
             int widthPad = Math.Max(4, (int)Math.Ceiling(nominal * .09));
             double heightPad = Math.Max(5, nominal * .14);
@@ -148,6 +156,8 @@ internal static class FacePalette
                     int idx = rowOff + x;
                     if (solidComponents is not null && solidComponents[idx] != 0) continue;
                     Rgb p = inBounds ? image.GetUnchecked(area.X + x, iy) : image[area.X + x, iy];
+                    // The olive bevel can connect adjacent shells into one double-width component.
+                    if (theme == Theme.Underwater && wildKind == FaceKind.Green && p.Lightness < 116) continue;
                     if (BoardReader.Classify(p, theme) == (wildKind, true))
                         mask[idx] = 1;
                 }

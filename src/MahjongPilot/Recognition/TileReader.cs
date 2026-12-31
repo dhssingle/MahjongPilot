@@ -621,8 +621,8 @@ internal static class TileReader
             refined[i] = FineScoreFast(image, cover, templates[coarse[i].Template], coarse[i]);
         Array.Sort(refined, (a, b) => b.Score.CompareTo(a.Score));
 
-        bool wan = templates[refined[0].Template].Name.EndsWith('萬')
-            || (keep > 1 && templates[refined[1].Template].Name.EndsWith('萬'));
+        bool wan = templates[refined[0].Template].HasWanGlyph
+            || (keep > 1 && templates[refined[1].Template].HasWanGlyph);
 
         if (refined[0].Score < 0.40f) return (null, 0, wan, default);
 
@@ -849,8 +849,8 @@ internal static class TileReader
             refined[i] = FineScoreFast(image, cover, templates[coarse[i].Template], coarse[i]);
         Array.Sort(refined, (a, b) => b.Score.CompareTo(a.Score));
         bool dense = cover.Kind == FaceKind.Regular && (refined[0].Score < 0.55f || refined[0].Score - refined[1].Score < 0.03f
-            || templates[refined[0].Template].Name.EndsWith('萬')
-            || (refined.Length > 1 && templates[refined[1].Template].Name.EndsWith('萬'))
+            || templates[refined[0].Template].HasWanGlyph
+            || (refined.Length > 1 && templates[refined[1].Template].HasWanGlyph)
             || !FitsKind(cover.Kind, templates[refined[0].Template].Name));
         if (dense)
         {
@@ -869,7 +869,7 @@ internal static class TileReader
         float best = refined[0].Score;
         float second = refined.Length > 1 ? refined[1].Score : -1f;
         var bestBounds = new Rectangle(refined[winner].X, refined[winner].Y, refined[winner].W, refined[winner].H);
-        if (bestName.EndsWith('萬') || (refined.Length > 1 && templates[refined[1].Template].Name.EndsWith('萬')))
+        if (templates[refined[0].Template].HasWanGlyph || (refined.Length > 1 && templates[refined[1].Template].HasWanGlyph))
         {
             var wide = CoarseWan(image, cover, templates);
             var verified = VerifyWan(image, cover, templates, wide.Length > 0 ? wide : coarse, excludeOneWan, dense: true);
@@ -918,7 +918,7 @@ internal static class TileReader
         float best = refined[0].Score;
         float second = refined.Length > 1 ? refined[1].Score : -1f;
         var bestBounds = new Rectangle(refined[0].X, refined[0].Y, refined[0].W, refined[0].H);
-        if (bestName.EndsWith('萬') || (refined.Length > 1 && templates[refined[1].Template].Name.EndsWith('萬')))
+        if (templates[refined[0].Template].HasWanGlyph || (refined.Length > 1 && templates[refined[1].Template].HasWanGlyph))
         {
             var wide = CoarseWan(image, cover, templates);
             var verified = VerifyWan(image, cover, templates, wide.Length > 0 ? wide : coarse, excludeOneWan, dense: true);
@@ -1574,13 +1574,13 @@ internal static class TileReader
             string blockName = i is >= 32 and <= 35 ? "block_wild01" : i is >= 36 and <= 39 ? "block_wild02" : "block_normal";
             if (!items.TryGetValue(iconName, out AtlasItem icon) || !items.TryGetValue(blockName, out AtlasItem block))
                 continue;
-            Template? template = Compose(atlas, atlasW, atlasH, block, icon, Names[i]);
+            Template? template = Compose(atlas, atlasW, atlasH, block, icon, Names[i], theme);
             if (template is not null) templates.Add(template);
         }
         return templates.Count >= 30 ? templates.ToArray() : null;
     }
 
-    private static Template? Compose(byte[] atlas, int atlasW, int atlasH, AtlasItem block, AtlasItem icon, string name)
+    private static Template? Compose(byte[] atlas, int atlasW, int atlasH, AtlasItem block, AtlasItem icon, string name, Theme theme)
     {
         int canvasW = Math.Max(block.SrcWidth, 1);
         int canvasH = Math.Max(block.SrcHeight, 1);
@@ -1609,7 +1609,7 @@ internal static class TileReader
             rgb[dst + 1] = (byte)((canvas[src + 1] * a + 245 * (255 - a)) / 255);
             rgb[dst + 2] = (byte)((canvas[src + 2] * a + 245 * (255 - a)) / 255);
         }
-        return new Template(name, w, h, rgb);
+        return new Template(name, w, h, rgb, theme);
     }
 
     private static void Blit(byte[] atlas, int atlasW, int atlasH, AtlasItem item, byte[] canvas, int canvasW, int canvasH)
@@ -1797,9 +1797,13 @@ internal static class TileReader
     {
         private readonly System.Collections.Concurrent.ConcurrentDictionary<(int W, int H), byte[]> scaled = [];
 
-        public Template(string name, int width, int height, byte[] rgb)
+        // Underwater uses marine icons even for entries whose internal names end in 萬.
+        public bool HasWanGlyph { get; }
+
+        public Template(string name, int width, int height, byte[] rgb, Theme theme)
         {
             Name = name;
+            HasWanGlyph = theme != Theme.Underwater && name.EndsWith('萬');
             Width = width;
             Height = height;
             Rgb = rgb;
