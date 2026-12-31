@@ -174,6 +174,44 @@ public sealed class ChallengeCalendarTests
     }
 
     [Fact]
+    public void SummerTileOnBlueBoardDoesNotLookLikeChallengeButtons()
+    {
+        using var bitmap = new Bitmap(1482, 1151);
+        using (var graphics = Graphics.FromImage(bitmap))
+        using (var summer = new SolidBrush(Color.FromArgb(212, 164, 56)))
+        {
+            // 2026-09-16 Score Attack: the two center samples hit 夏 and the blue board.
+            graphics.Clear(Color.FromArgb(73, 121, 175));
+            graphics.FillRectangle(summer, 532, 678, 59, 76);
+        }
+        var image = new PixelImage(bitmap);
+        Assert.Null(GameScreen.StartButton(image));
+        Assert.Null(new GameScreen(image, []).CancelStartChallenge());
+    }
+
+    [Fact]
+    public void ChallengeButtonsRequireBothFillsAndTolerateWhiteLabels()
+    {
+        using var bitmap = new Bitmap(1000, 800);
+        using (var graphics = Graphics.FromImage(bitmap))
+        {
+            graphics.Clear(Color.Black);
+            graphics.FillRectangle(Brushes.Orange, 270, 480, 200, 56);
+            graphics.FillRectangle(Brushes.Teal, 610, 480, 40, 56);
+        }
+        Assert.Null(GameScreen.StartButton(new PixelImage(bitmap)));
+        using (var graphics = Graphics.FromImage(bitmap))
+        {
+            graphics.FillRectangle(Brushes.Teal, 530, 480, 200, 56);
+            graphics.FillRectangle(Brushes.White, 335, 480, 70, 56);
+            graphics.FillRectangle(Brushes.White, 610, 480, 40, 56);
+        }
+        Rectangle? start = GameScreen.StartButton(new PixelImage(bitmap));
+        Assert.NotNull(start);
+        Assert.True(new Rectangle(270, 480, 200, 56).Contains(GameScreen.Center(start.Value)));
+    }
+
+    [Fact]
     public void ConfirmLeaveFindsConfirmButtonWhenCancelIsPresent()
     {
         using var bitmap = new Bitmap(1500, 1165);

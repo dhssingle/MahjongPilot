@@ -169,11 +169,17 @@ internal sealed class GameScreen(PixelImage image, TextWord[][] lines, GameTextR
         {
             int y = h * ratio / 100;
             if ((uint)y >= (uint)h) continue;
-            Rgb start = image[w * 37 / 100, y];
-            Rgb cancel = image[w * 63 / 100, y];
-            bool warm = start.Red > 175 && start.Green > 100 && start.Blue < 90 && start.Red - start.Blue > 100;
-            bool teal = cancel.Green > 90 && cancel.Blue > 80 && cancel.Red < 90 && cancel.Green - cancel.Red > 25;
-            if (!warm || !teal) continue;
+            // A single summer tile and the blue board can match both center pixels.
+            // Require broad fills on the same row, allowing gaps for the white labels.
+            int warm = 0, teal = 0;
+            for (int offset = -8; offset <= 8; offset += 2)
+            {
+                Rgb start = image[w * (37 + offset) / 100, y];
+                Rgb cancel = image[w * (63 + offset) / 100, y];
+                if (start.Red > 175 && start.Green > 100 && start.Blue < 90 && start.Red - start.Blue > 100) warm++;
+                if (cancel.Green > 90 && cancel.Blue > 80 && cancel.Red < 90 && cancel.Green - cancel.Red > 25) teal++;
+            }
+            if (warm < 5 || teal < 5) continue;
             int top = h * Math.Max(0, ratio - 4) / 100;
             int bottom = Math.Min(h - 1, h * (ratio + 5) / 100);
             return Rectangle.FromLTRB(w * 26 / 100, top, w * 49 / 100, bottom);

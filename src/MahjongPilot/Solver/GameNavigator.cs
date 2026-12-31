@@ -11,6 +11,7 @@ internal sealed class GameNavigator(
     bool activate = false, string? unresolvedDirectory = null, string? routeMemoryPath = null)
 {
     private enum ReopenOutcome { Reopened, AlreadyCompleted }
+    private const int MaxStartClicks = 3;
 
     private readonly HudReader hud = new();
     private readonly BoardReader board = new();
@@ -35,16 +36,17 @@ internal sealed class GameNavigator(
         int restarts = 0;
         int focusRecoveries = 0;
         int introRetries = 0;
+        int startClicks = 0;
         int rescans = 0;
         bool unverifiedRetryPending = false;
         int unverifiedMoves = 0;
         GamePlayer? activePlayer = null;
-        try
+        while (true)
         {
-            while (true)
+            using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+            budget.CancelAfter(TimeSpan.FromMinutes(10));
+            try
             {
-                using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
-                budget.CancelAfter(TimeSpan.FromMinutes(10));
                 int exitCode;
                 try
                 {
@@ -62,7 +64,12 @@ internal sealed class GameNavigator(
                         Console.Error.WriteLine("The challenge is already completed. Stopping retries.");
                         return (0, moves, null);
                     }
-                    if (screen.StartChallenge() is { } intro)
+                    Rectangle? start = screen.StartChallenge();
+                    if (start is null && !screen.HasLeavePrompt()
+                        && GameScreen.StartButton(screen.Image) is { } fallback
+                        && hud.Read(screen.Image, mode, budget.Token) is null)
+                        start = fallback;
+                    if (start is { } intro)
                     {
                         GameMode modalMode = screen.StartChallengeMode();
                         if (modalMode != GameMode.Auto && modalMode != mode)
@@ -73,29 +80,16 @@ internal sealed class GameNavigator(
                             WaitMs(700);
                             return (2, moves, $"Unexpected {modalMode} start dialog appeared while playing {mode}.");
                         }
+                        // Each continue renews the solver timeout, so bound intro clicks separately.
+                        if (startClicks >= MaxStartClicks)
+                            return (2, moves, $"The {mode} start dialog persisted after {startClicks} clicks.");
                         Console.Error.WriteLine("Starting the challenge.");
                         desktop.Click(position, GameScreen.Center(intro));
+                        startClicks++;
                         WaitMs(700);
                         continue;
                     }
-                    if (hud.Read(screen.Image, mode, budget.Token) is null
-                        && !screen.HasLeavePrompt()
-                        && GameScreen.StartButton(screen.Image) is { } introButton)
-                    {
-                        GameMode modalMode = screen.StartChallengeMode();
-                        if (modalMode != GameMode.Auto && modalMode != mode)
-                        {
-                            Console.Error.WriteLine($"Canceling unexpected {modalMode} start dialog while playing {mode}.");
-                            Rectangle cancelBtn = screen.CancelStartChallenge() ?? screen.Area(0.52, 0.56, 0.74, 0.70);
-                            desktop.Click(position, GameScreen.Center(cancelBtn));
-                            WaitMs(700);
-                            return (2, moves, $"Unexpected {modalMode} start dialog appeared while playing {mode}.");
-                        }
-                        Console.Error.WriteLine("Starting the challenge.");
-                        desktop.Click(position, GameScreen.Center(introButton));
-                        WaitMs(700);
-                        continue;
-                    }
+                    startClicks = 0;
                     if (hud.IsWin(screen.Image, mode, budget.Token)) return (0, moves, null);
                     // Each deal gets a full move budget. Earlier attempts are a different shuffle of the same layout.
                     activePlayer = new GamePlayer(desktop, position, settings with
@@ -266,12 +260,12 @@ internal sealed class GameNavigator(
                 }
                 return (exitCode, moves, activePlayer.StopReason);
             }
-        }
-        catch (OperationCanceledException) when (!token.IsCancellationRequested)
-        {
-            control?.Check();
-            activePlayer?.RecordTimeoutDeadEnd();
-            return (2, moves + (activePlayer?.AppliedMoves ?? 0), "Timed out after 10 minutes.");
+            catch (OperationCanceledException) when (budget.IsCancellationRequested && !token.IsCancellationRequested)
+            {
+                control?.Check();
+                activePlayer?.RecordTimeoutDeadEnd();
+                return (2, moves + (activePlayer?.AppliedMoves ?? 0), "Timed out after 10 minutes.");
+            }
         }
     }
 
@@ -446,6 +440,7 @@ internal sealed class GameNavigator(
     private bool WaitForDealtTiles(GameMode mode, Settings settings, bool checkAlreadyEarned = false)
     {
         var waiting = Stopwatch.StartNew();
+        int starts = 0;
         while (waiting.Elapsed < navigation)
         {
             var (position, screen) = Observe();
@@ -462,6 +457,11 @@ internal sealed class GameNavigator(
             }
             if (screen.StartChallenge() is { } startBtn)
             {
+                if (starts >= MaxStartClicks)
+                {
+                    WaitMs(200);
+                    continue;
+                }
                 GameMode modalMode = screen.StartChallengeMode();
                 if (modalMode != GameMode.Auto && modalMode != mode)
                 {
@@ -473,6 +473,7 @@ internal sealed class GameNavigator(
                 try
                 {
                     desktop.Click(position, GameScreen.Center(startBtn));
+                    starts++;
                 }
                 catch (GameWindowFocusException) when (activate)
                 {
@@ -523,7 +524,7 @@ internal sealed class GameNavigator(
                 }
                 return false;
             }
-            if (screen.StartChallenge() is { } intro && starts < 3)
+            if (screen.StartChallenge() is { } intro && starts < MaxStartClicks)
             {
                 GameMode modalMode = screen.StartChallengeMode();
                 if (modalMode != GameMode.Auto && modalMode != mode)

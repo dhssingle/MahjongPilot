@@ -3911,6 +3911,7 @@ public sealed class GameTests
         {
             using var bmp = new Bitmap(modalShot);
             var img = new PixelImage(bmp);
+            Assert.NotNull(GameScreen.StartButton(img));
             Assert.Null(new HudReader().Read(img, GameMode.MatchAttack, default));
             GameScreen screen = GameScreen.Read(new GameTextReader(), img, default);
             Assert.Equal(GameMode.GoldenTiles, screen.StartChallengeMode());
