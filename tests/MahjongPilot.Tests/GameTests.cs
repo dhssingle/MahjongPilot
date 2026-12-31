@@ -1466,6 +1466,7 @@ public sealed class GameTests
     }
 
     [Fact]
+    [Trait("Requires", "WindowsOcr")]
     public void MinimumShapeStillEnforcesRegularThresholdOnLightningFallback()
     {
         var rect = new Rectangle(200, 200, 60, 81);
@@ -1967,6 +1968,7 @@ public sealed class GameTests
     }
 
     [Fact]
+    [Trait("Requires", "WindowsOcr")]
     public void LightningReaderDetectsBrightGlowingGreenLightningTile()
     {
         var greenCounter = new LightningCounter(99, 19);
@@ -2068,6 +2070,7 @@ public sealed class GameTests
     }
 
     [Fact]
+    [Trait("Requires", "WindowsOcr")]
     public void ReadScaledTextHandlesClippedRegions()
     {
         using var bmp = new Bitmap(320, 80);
@@ -2126,6 +2129,7 @@ public sealed class GameTests
     }
 
     [Fact]
+    [Trait("Requires", "WindowsOcr")]
     public void PulsingLightningTileWithRedUrgentDigitMatchesCounter()
     {
         var reader = new GameTextReader();
@@ -2233,6 +2237,7 @@ public sealed class GameTests
     }
 
     [Fact]
+    [Trait("Requires", "WindowsOcr")]
     public void HasLeavePromptFallsBackToScaledOcrWhenFullScreenOcrDropsModalText()
     {
         using var bmp = new Bitmap(1500, 1166);
@@ -2617,6 +2622,7 @@ public sealed class GameTests
     }
 
     [Fact]
+    [Trait("Requires", "WindowsOcr")]
     public void HudReaderFastCounterDigitsPathReadsMatchAndScoreAttackAndRejectsMissingPanel()
     {
         const int w = 1500, h = 1166;
@@ -3086,6 +3092,7 @@ public sealed class GameTests
     }
 
     [Fact]
+    [Trait("Requires", "WindowsOcr")]
     public void WarmGoldLightningMatchesItsCounter()
     {
         var counter = new LightningCounter(42, 19);

@@ -71,8 +71,11 @@ internal sealed class WindowsDesktop
             if (Native.GetForegroundWindow() == existing && IsGameWindow(existing)) return;
         }
 
+#if !NATIVE_AOT
         if (TryActivatePackagedApp()) return;
+#endif
 
+        // Native AOT has no built-in COM activation. Use the same AppsFolder fallback.
         string explorer = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
         using Process? shell = Process.Start(new ProcessStartInfo(explorer)
         {
@@ -81,6 +84,7 @@ internal sealed class WindowsDesktop
         });
     }
 
+#if !NATIVE_AOT
     private static bool TryActivatePackagedApp()
     {
         try
@@ -103,6 +107,7 @@ internal sealed class WindowsDesktop
             return false;
         }
     }
+#endif
 
     private static nint FindGameWindow()
     {

@@ -78,6 +78,7 @@ public sealed class ChallengeCalendarTests
     }
 
     [Fact]
+    [Trait("Requires", "WindowsOcr")]
     public void ReadsCardsWhenTheSelectedDayIsPaintedButMissingFromFullScreenOcr()
     {
         var today = new DateOnly(2026, 2, 28);

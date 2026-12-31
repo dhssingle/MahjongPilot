@@ -1,0 +1,56 @@
+name: Native AOT release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+      # Hosted Server images do not guarantee a Chinese OCR profile or Microsoft YaHei.
+      - name: Run Release tests without desktop OCR dependencies
+        run: dotnet test MahjongPilot.slnx -c Release --artifacts-path artifacts/tests --filter "Requires!=WindowsOcr"
+      - name: Publish and verify Windows x64 package
+        shell: pwsh
+        run: ./scripts/Publish-NativeAot.ps1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: MahjongPilot-win-x64
+          path: |
+            artifacts/release/MahjongPilot-win-x64.zip
+            artifacts/release/MahjongPilot-win-x64.zip.sha256
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: MahjongPilot-win-x64
+      - name: Verify package checksum
+        run: sha256sum --check MahjongPilot-win-x64.zip.sha256
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes --title "MahjongPilot $GITHUB_REF_NAME" \
+            MahjongPilot-win-x64.zip MahjongPilot-win-x64.zip.sha256
