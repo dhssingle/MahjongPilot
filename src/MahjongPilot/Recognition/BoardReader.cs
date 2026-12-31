@@ -273,6 +273,7 @@ internal sealed class BoardReader
                 allowGold, knownLayout, removedSlots, lightning, text, token);
         }
 
+        RemoveUnconfirmedFlowers(image, faces, theme, style);
         Face[] ordered = faces.OrderBy(f => f.Bounds.Y).ThenBy(f => f.Bounds.X).ToArray();
         if (alignment is not null)
         {
@@ -294,6 +295,31 @@ internal sealed class BoardReader
             alignment = alignment with { SlotByFaceIndex = slotByOrdered, FaceIndexBySlot = faceBySlot };
         }
         return new BoardView(theme, ordered, width, alignment);
+    }
+
+    internal static void RemoveUnconfirmedFlowers(PixelImage image, List<Face> faces, Theme theme, TileStyle style)
+    {
+        if (theme != Theme.Tranquility || style == TileStyle.Large) return;
+
+        // Grass visible through empty slots passes the green color probe. Keep the
+        // pink/purple petals of partially covered tiles even when their names are unclear.
+        // QuickTemplateScore returns NaN without the atlas, preserving visual-only play.
+        faces.RemoveAll(face => face is { Kind: FaceKind.Green, Available: true, Name: null }
+            && !HasPetals(face.Bounds)
+            && TileReader.QuickTemplateScore(image, face.Bounds, face.Kind, theme, style) < .40f);
+
+        bool HasPetals(Rectangle bounds)
+        {
+            int petals = 0;
+            for (int y = 2; y <= 17; y++)
+            for (int x = 2; x <= 17; x++)
+            {
+                Rgb pixel = image[bounds.X + bounds.Width * x / 20, bounds.Y + bounds.Height * y / 20];
+                if (pixel.Red > 110 && pixel.Red > pixel.Green + 30 && pixel.Blue >= pixel.Green - 15
+                    && ++petals >= 4) return true;
+            }
+            return false;
+        }
     }
 
     private static LayoutAlignment? ApplyLayoutRefinement(
@@ -466,6 +492,8 @@ internal sealed class BoardReader
         }
 
         TileReader.Assign(image, faces, theme, style);
+        RemoveUnconfirmedFlowers(image, faces, theme, style);
+        if (faces.Count < 2) return null;
 
         // Drift guard: if enough bright regular tiles were probed, confirm the template matcher agrees.
         int checkedReg = 0, namedReg = 0;
